@@ -13,15 +13,16 @@ modules and gets wired in subsequent commits. Keeping app.py thin makes the
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from typing import AsyncIterator
 
 import redis.asyncio as redis_asyncio
 from fastapi import FastAPI
 
-from gateway.api.v1 import health
+from gateway.api.v1 import chat, health
 from gateway.config import Settings, load_settings
 from gateway.observability.logging import configure_logging, get_logger
+from gateway.providers.registry import build_providers
 
 
 def _build_redis_client(settings: Settings) -> redis_asyncio.Redis:
@@ -46,11 +47,25 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     redis_client = _build_redis_client(settings)
     app.state.redis = redis_client
-    log.info("startup", redis_url=settings.redis.url, providers=len(settings.providers))
+
+    providers = build_providers(settings.providers)
+    app.state.providers = providers
+
+    log.info(
+        "startup",
+        redis_url=settings.redis.url,
+        providers_loaded=list(providers.keys()),
+        providers_configured=len(settings.providers),
+    )
 
     try:
         yield
     finally:
+        for p in providers.values():
+            try:
+                await p.aclose()
+            except Exception as exc:
+                log.warning("provider.close_failed", name=p.name, error=str(exc))
         await redis_client.aclose()
         log.info("shutdown")
 
@@ -73,6 +88,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.settings = settings
 
     app.include_router(health.router)
+    app.include_router(chat.router)
 
     return app
 

@@ -36,7 +36,7 @@ async def ready(request: Request) -> JSONResponse:
         pong = await redis.ping()
         if not pong:
             raise RuntimeError("ping returned falsy")
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         return JSONResponse(
             {"status": "not_ready", "reason": f"redis: {exc!s}"},
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
