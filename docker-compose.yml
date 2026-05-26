@@ -1,0 +1,53 @@
+# One-command local stack. `docker compose up --build` brings the whole gateway
+# online with Redis (vector-search capable) and a Prometheus scrape target.
+# Real OpenAI/Anthropic calls stay OFF unless you export the API keys.
+
+services:
+  redis:
+    # redis-stack-server includes RediSearch which we need for vector similarity.
+    # The plain `redis:7` image does NOT ship the search module.
+    image: redis/redis-stack-server:7.4.0-v1
+    container_name: ferramesh-redis
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 2s
+      retries: 5
+    volumes:
+      - redis-data:/data
+
+  gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: ferramesh-gateway
+    depends_on:
+      redis:
+        condition: service_healthy
+    ports:
+      - "8080:8080"
+    environment:
+      FERRAMESH_CONFIG_FILE: /app/config/config.example.yaml
+      FERRAMESH_REDIS__URL: redis://redis:6379/0
+      # Real-provider keys: leave unset to run fully offline against the mock.
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+    volumes:
+      # Persist fastembed ONNX downloads so restarts don't re-pull the model.
+      - model-cache:/app/models
+
+  prometheus:
+    image: prom/prometheus:v3.0.1
+    container_name: ferramesh-prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./config/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    depends_on:
+      - gateway
+
+volumes:
+  redis-data:
+  model-cache:

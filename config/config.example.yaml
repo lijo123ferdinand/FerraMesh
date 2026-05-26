@@ -1,0 +1,113 @@
+# FerraMesh example config. Copy to config.local.yaml to customize.
+#
+# Every section here maps 1:1 to a Pydantic model in gateway/config.py.
+# Env vars override file values with the prefix FERRAMESH_ and __ as nesting,
+# e.g. FERRAMESH_REDIS__URL=redis://...
+
+server:
+  host: 0.0.0.0
+  port: 8080
+
+redis:
+  url: redis://localhost:6379/0
+  # Single shared connection pool. Sized for hundreds of concurrent streams
+  # without exhausting Redis connections.
+  pool_max_connections: 64
+
+rate_limit:
+  enabled: true
+  # Token-bucket capacity and refill are PER API KEY. "Token" here is the LLM
+  # token (input + output estimate), not requests — that's why the bucket is
+  # large. See gateway/rate_limit/token_bucket.py for the Lua script.
+  default_capacity_tokens: 100000
+  default_refill_tokens_per_sec: 1000
+
+cache:
+  enabled: true
+  # 0.95 cosine similarity is a conservative default. Lower → more hits + more
+  # risk of returning a semantically-close-but-wrong response. See README
+  # "Semantic cache tradeoffs" section for measured hit-rate at 0.90 vs 0.95.
+  similarity_threshold: 0.95
+  ttl_seconds: 3600
+  # Local ONNX embedding model. ~33MB, runs offline, ~5ms per embed on CPU.
+  embedding_model: BAAI/bge-small-en-v1.5
+  embedding_dim: 384
+  # Redis vector index name.
+  index_name: ferramesh:cache:idx
+
+routing:
+  # One of: round_robin | least_latency | cost_aware
+  strategy: round_robin
+  # least_latency uses an EWMA of recent provider latencies; cost_aware
+  # picks the cheapest provider whose breaker is closed.
+  least_latency_ewma_alpha: 0.3
+
+resilience:
+  retry:
+    max_attempts: 3
+    initial_backoff_ms: 100
+    max_backoff_ms: 5000
+    # Full jitter (AWS-style) to avoid thundering herd on a recovering provider.
+    jitter: full
+  circuit_breaker:
+    # Open the breaker after this many consecutive failures. Per (provider,model).
+    failure_threshold: 5
+    # How long to stay open before allowing a probe request.
+    recovery_timeout_sec: 30
+    # In half-open, only this many requests are allowed through to test recovery.
+    half_open_max_calls: 2
+
+providers:
+  # Mock providers are load-bearing for benchmarks and offline testing.
+  - name: mock-fast
+    type: mock
+    enabled: true
+    cost_per_1k_input_tokens: 0.001
+    cost_per_1k_output_tokens: 0.002
+    options:
+      base_latency_ms: 50
+      jitter_ms: 20
+      error_rate: 0.0
+      tokens_per_response: 60
+
+  - name: mock-cheap-slow
+    type: mock
+    enabled: true
+    cost_per_1k_input_tokens: 0.0001
+    cost_per_1k_output_tokens: 0.0002
+    options:
+      base_latency_ms: 200
+      jitter_ms: 50
+      error_rate: 0.02
+      tokens_per_response: 60
+
+  # Real adapters: implemented but OFF until you provide an API key.
+  - name: openai-gpt-4o-mini
+    type: openai
+    enabled: false
+    cost_per_1k_input_tokens: 0.00015
+    cost_per_1k_output_tokens: 0.0006
+    options:
+      model: gpt-4o-mini
+
+  - name: anthropic-haiku
+    type: anthropic
+    enabled: false
+    cost_per_1k_input_tokens: 0.0008
+    cost_per_1k_output_tokens: 0.004
+    options:
+      model: claude-haiku-4-5
+
+# API keys are inline for the demo. Production would back this with a DB
+# (and rotate keys). See README "Production hardening" for the migration path.
+api_keys:
+  - key: demo-key-1
+    rate_limit_tokens_per_min: 600000
+
+observability:
+  log_level: INFO
+  # json for prod / log aggregation; console for local dev.
+  log_format: json
+  metrics_enabled: true
+  # Histogram buckets tuned for LLM latency (50ms..30s).
+  latency_buckets_ms: [10, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 30000]
