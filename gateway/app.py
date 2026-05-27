@@ -24,6 +24,7 @@ from gateway.config import Settings, load_settings
 from gateway.observability.logging import configure_logging, get_logger
 from gateway.orchestrator import Orchestrator
 from gateway.providers.registry import build_providers
+from gateway.rate_limit.token_bucket import TokenBucketRateLimiter
 from gateway.resilience.circuit_breaker import BreakerPolicy, BreakerRegistry
 from gateway.resilience.retry import RetryPolicy
 from gateway.routing.registry import build_strategy
@@ -75,6 +76,15 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         retry_policy=retry_policy,
         breakers=breakers,
     )
+
+    if settings.rate_limit.enabled:
+        app.state.rate_limiter = TokenBucketRateLimiter(
+            redis_client,
+            default_capacity=settings.rate_limit.default_capacity_tokens,
+            default_refill_per_sec=settings.rate_limit.default_refill_tokens_per_sec,
+        )
+    else:
+        app.state.rate_limiter = None
 
     log.info(
         "startup",

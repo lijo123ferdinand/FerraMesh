@@ -74,7 +74,11 @@ async def test_no_providers_returns_503(make_settings, monkeypatch):
     app = create_app(settings=settings)
     async with app.router.lifespan_context(app):
         transport = ASGITransport(app=app)
-        async with AsyncClient(transport=transport, base_url="http://test") as ac:
+        async with AsyncClient(
+            transport=transport,
+            base_url="http://test",
+            headers={"Authorization": "Bearer test-key"},
+        ) as ac:
             r = await ac.post(
                 "/v1/chat/completions",
                 json={

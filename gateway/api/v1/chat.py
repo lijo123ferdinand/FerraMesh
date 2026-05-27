@@ -17,7 +17,7 @@ from __future__ import annotations
 import json
 from collections.abc import AsyncIterator
 
-from fastapi import APIRouter, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import StreamingResponse
 
 from gateway.api.v1.schemas import (
@@ -25,6 +25,8 @@ from gateway.api.v1.schemas import (
     OpenAIChatResponse,
     internal_chunk_to_openai,
 )
+from gateway.middleware.auth import ResolvedApiKey, require_api_key
+from gateway.middleware.rate_limit import enforce_rate_limit
 from gateway.observability.logging import get_logger
 from gateway.orchestrator import NoProvidersAvailable, Orchestrator
 from gateway.providers.errors import (
@@ -54,7 +56,16 @@ def _http_status_for(exc: ProviderError) -> int:
 
 
 @router.post("/chat/completions")
-async def chat_completions(req: OpenAIChatRequest, request: Request):
+async def chat_completions(
+    req: OpenAIChatRequest,
+    request: Request,
+    api_key: ResolvedApiKey = Depends(require_api_key),
+):
+    # Rate-limit check is called inline (not via Depends) because using a
+    # FastAPI dependency that also takes the body model double-registers the
+    # schema and 422s legitimate requests.
+    await enforce_rate_limit(request, req, api_key)
+
     orchestrator: Orchestrator = request.app.state.orchestrator
     internal = req.to_internal()
 

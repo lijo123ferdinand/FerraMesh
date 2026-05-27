@@ -90,7 +90,13 @@ async def app(test_settings: Settings, monkeypatch):
 @pytest_asyncio.fixture
 async def client(app) -> AsyncIterator[AsyncClient]:
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as ac:
+    # Pre-set the bearer header so individual tests don't have to repeat it.
+    # The default settings include an api_key entry with key="test-key".
+    async with AsyncClient(
+        transport=transport,
+        base_url="http://test",
+        headers={"Authorization": "Bearer test-key"},
+    ) as ac:
         yield ac
 
 

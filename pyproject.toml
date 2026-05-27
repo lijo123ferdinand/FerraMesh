@@ -35,7 +35,7 @@ dev = [
     "pytest>=8.3",
     "pytest-asyncio>=0.24",
     "pytest-cov>=6.0",
-    "fakeredis>=2.26",
+    "fakeredis[lua]>=2.26",
     "ruff>=0.8",
     "httpx>=0.28",
 ]
@@ -46,6 +46,11 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 include = ["gateway*"]
+
+[tool.setuptools.package-data]
+# Ship the Lua script alongside its Python wrapper so importlib.resources can
+# locate it both in editable installs and in the built wheel/Docker image.
+"gateway.rate_limit" = ["*.lua"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
@@ -58,4 +63,6 @@ target-version = "py312"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP", "SIM", "RUF"]
-ignore = ["E501"]  # line length handled by formatter
+# E501: line length handled by formatter.
+# B008: `Depends(...)` in default is the canonical FastAPI pattern.
+ignore = ["E501", "B008"]
