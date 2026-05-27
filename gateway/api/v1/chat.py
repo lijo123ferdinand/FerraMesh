@@ -1,9 +1,8 @@
 """OpenAI-compatible /v1/chat/completions endpoint.
 
-At this stage the endpoint goes straight to a provider via a placeholder
-`_select_provider` function. Subsequent commits replace that body with
-the router → cache → breaker → retry → fallback orchestrator. Keeping the
-wiring stub-able means each follow-up commit changes ONE thing.
+The endpoint is intentionally thin: parse → hand to orchestrator → format out.
+All routing/retry/breaker/cache logic lives in the orchestrator, so the HTTP
+layer never grows into a god-function.
 
 End-to-end streaming
 --------------------
@@ -27,7 +26,7 @@ from gateway.api.v1.schemas import (
     internal_chunk_to_openai,
 )
 from gateway.observability.logging import get_logger
-from gateway.providers.base import Provider
+from gateway.orchestrator import NoProvidersAvailable, Orchestrator
 from gateway.providers.errors import (
     ProviderAuthError,
     ProviderError,
@@ -40,22 +39,6 @@ from gateway.providers.models import ChatRequest
 log = get_logger("gateway.api.chat")
 
 router = APIRouter(prefix="/v1", tags=["chat"])
-
-
-def _select_provider(app_state, request: ChatRequest) -> Provider:
-    """Pick the provider to serve this request.
-
-    PLACEHOLDER — replaced in the routing commit by RoutingStrategy.select().
-    For now: first enabled provider (insertion order from config). This keeps
-    the endpoint testable end-to-end before the router exists.
-    """
-    providers: dict[str, Provider] = app_state.providers
-    if not providers:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="no providers configured",
-        )
-    return next(iter(providers.values()))
 
 
 def _http_status_for(exc: ProviderError) -> int:
@@ -72,12 +55,12 @@ def _http_status_for(exc: ProviderError) -> int:
 
 @router.post("/chat/completions")
 async def chat_completions(req: OpenAIChatRequest, request: Request):
+    orchestrator: Orchestrator = request.app.state.orchestrator
     internal = req.to_internal()
-    provider = _select_provider(request.app.state, internal)
 
     if internal.stream:
         return StreamingResponse(
-            _stream_sse(provider, internal),
+            _stream_sse(orchestrator, internal),
             media_type="text/event-stream",
             headers={
                 # Disable proxy buffering so chunks reach the client immediately.
@@ -89,16 +72,22 @@ async def chat_completions(req: OpenAIChatRequest, request: Request):
         )
 
     try:
-        resp = await provider.chat(internal)
+        resp = await orchestrator.chat(internal)
+    except NoProvidersAvailable as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)
+        ) from exc
     except ProviderError as exc:
-        log.warning("chat.provider_error", provider=provider.name, error=str(exc))
+        log.warning("chat.provider_error", provider=exc.provider, error=str(exc))
         raise HTTPException(status_code=_http_status_for(exc), detail=str(exc)) from exc
 
     return OpenAIChatResponse.from_internal(resp)
 
 
-async def _stream_sse(provider: Provider, internal: ChatRequest) -> AsyncIterator[bytes]:
-    """Wrap the provider stream as SSE framed JSON chunks.
+async def _stream_sse(
+    orchestrator: Orchestrator, internal: ChatRequest
+) -> AsyncIterator[bytes]:
+    """Wrap the orchestrator stream as SSE framed JSON chunks.
 
     OpenAI's SSE format:
       data: {<chunk>}\n\n
@@ -109,12 +98,8 @@ async def _stream_sse(provider: Provider, internal: ChatRequest) -> AsyncIterato
     behaviour and lets naive clients latch onto the role once).
     """
     first = True
-    chunk_id = ""
-    model = internal.model
     try:
-        async for chunk in provider.stream(internal):
-            chunk_id = chunk.id or chunk_id
-            model = chunk.model or model
+        async for chunk in orchestrator.stream(internal):
             payload = internal_chunk_to_openai(
                 chunk_id=chunk.id,
                 model=chunk.model,
@@ -125,11 +110,14 @@ async def _stream_sse(provider: Provider, internal: ChatRequest) -> AsyncIterato
             )
             first = False
             yield f"data: {payload.model_dump_json(exclude_none=True)}\n\n".encode()
+    except NoProvidersAvailable as exc:
+        err = {"error": {"message": str(exc), "type": "NoProvidersAvailable"}}
+        yield f"data: {json.dumps(err)}\n\n".encode()
     except ProviderError as exc:
         # Mid-stream failure: we can't change the HTTP status (already 200).
         # OpenAI's convention is to emit a data frame with an error field.
         # The client SDKs handle this.
-        log.warning("chat.stream_error", provider=provider.name, error=str(exc))
+        log.warning("chat.stream_error", provider=exc.provider, error=str(exc))
         err = {"error": {"message": str(exc), "type": type(exc).__name__}}
         yield f"data: {json.dumps(err)}\n\n".encode()
     yield b"data: [DONE]\n\n"

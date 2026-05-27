@@ -22,7 +22,9 @@ from fastapi import FastAPI
 from gateway.api.v1 import chat, health
 from gateway.config import Settings, load_settings
 from gateway.observability.logging import configure_logging, get_logger
+from gateway.orchestrator import Orchestrator
 from gateway.providers.registry import build_providers
+from gateway.routing.registry import build_strategy
 
 
 def _build_redis_client(settings: Settings) -> redis_asyncio.Redis:
@@ -51,11 +53,15 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     providers = build_providers(settings.providers)
     app.state.providers = providers
 
+    strategy = build_strategy(settings.routing)
+    app.state.orchestrator = Orchestrator(providers=providers, strategy=strategy)
+
     log.info(
         "startup",
         redis_url=settings.redis.url,
         providers_loaded=list(providers.keys()),
         providers_configured=len(settings.providers),
+        routing_strategy=strategy.name,
     )
 
     try:
