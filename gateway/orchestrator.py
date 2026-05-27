@@ -1,15 +1,31 @@
-"""Request orchestrator.
+"""Request orchestrator — the lifecycle owner.
 
-The orchestrator is the single place that knows the full request lifecycle:
+Per-request flow:
 
-  routing → (later: cache lookup) → execute → (later: retry/fallback/breaker)
-          → record outcome to routing strategy → return
+  1. Build the candidate set: all configured providers whose breakers allow.
+  2. Pick one via the routing strategy.
+  3. Run it through retry-with-backoff (transient blip → retry inside the
+     same request).
+  4. On non-retryable / exhausted retries:
+        - update the breaker for that provider
+        - mark the provider as "tried", remove from candidates
+        - go back to step 2 with the smaller candidate set (FALLBACK)
+  5. When the request succeeds, record success on the breaker and tell the
+     routing strategy about the observed latency.
+  6. If we run out of candidates, raise NoProvidersAvailable.
 
-This commit wires routing only. Each subsequent commit adds one capability
-to this file (or a helper imported into it). Keeping the lifecycle inside
-ONE class means the HTTP layer never has to compose these concerns itself,
-and tests for retry/cache/breaker can drive the orchestrator directly without
-spinning up FastAPI.
+Why retry AND fallback?
+  - Retry: handles transient failures on a single provider — many real-world
+    blips clear on the next attempt and we shouldn't churn through providers.
+  - Fallback: handles structural failures — the provider is genuinely
+    unhealthy and another one needs to serve the request.
+  Doing only retry would burn N attempts on a dead provider before erroring.
+  Doing only fallback would convert every flicker into a cross-provider
+  scramble.
+
+Streaming caveat: we can fall back BEFORE the first byte. Once we've yielded
+to the client, HTTP is committed — mid-stream failure surfaces as an error
+data frame (handled in api/v1/chat.py).
 """
 
 from __future__ import annotations
@@ -21,13 +37,15 @@ from gateway.observability.logging import get_logger
 from gateway.providers.base import Provider
 from gateway.providers.errors import ProviderError
 from gateway.providers.models import ChatChunk, ChatRequest, ChatResponse
+from gateway.resilience.circuit_breaker import BreakerRegistry
+from gateway.resilience.retry import RetryPolicy, retry_async
 from gateway.routing.base import RoutingStrategy
 
 log = get_logger("gateway.orchestrator")
 
 
 class NoProvidersAvailable(Exception):
-    """Raised when the strategy has no candidates to choose from."""
+    """All configured providers are unavailable (breaker-open or already tried)."""
 
 
 class Orchestrator:
@@ -35,72 +53,169 @@ class Orchestrator:
         self,
         providers: dict[str, Provider],
         strategy: RoutingStrategy,
+        *,
+        retry_policy: RetryPolicy | None = None,
+        breakers: BreakerRegistry | None = None,
     ) -> None:
         self._providers = providers
         self._strategy = strategy
+        self._retry_policy = retry_policy or RetryPolicy()
+        self._breakers = breakers
 
-    def _candidates(self, request: ChatRequest) -> list[Provider]:
-        # Future commits will filter by breaker state here. For now: all
-        # providers are candidates. The dict's insertion order matters for
-        # round-robin and cost-aware tiebreaks, so we preserve it.
-        return list(self._providers.values())
+    # ---- candidate selection ----------------------------------------------
+
+    def _live_candidates(
+        self, request: ChatRequest, exclude: set[str]
+    ) -> list[Provider]:
+        """Providers that the breaker permits and we haven't already tried."""
+        out: list[Provider] = []
+        for name, p in self._providers.items():
+            if name in exclude:
+                continue
+            if self._breakers is not None and not self._breakers.get(
+                name, request.model
+            ).allow():
+                continue
+            out.append(p)
+        return out
+
+    def _record_outcome(
+        self,
+        provider: Provider,
+        model: str,
+        latency_ms: float,
+        success: bool,
+        *,
+        counts_against_breaker: bool = True,
+    ) -> None:
+        self._strategy.record_outcome(provider.name, latency_ms, success)
+        if self._breakers is None:
+            return
+        breaker = self._breakers.get(provider.name, model)
+        if success:
+            breaker.on_success()
+        elif counts_against_breaker:
+            breaker.on_failure()
+
+    # ---- public API --------------------------------------------------------
 
     async def chat(self, request: ChatRequest) -> ChatResponse:
-        candidates = self._candidates(request)
-        provider = self._strategy.select(candidates, request)
-        if provider is None:
-            raise NoProvidersAvailable("no providers available to serve request")
+        tried: set[str] = set()
+        last_error: ProviderError | None = None
+        while True:
+            candidates = self._live_candidates(request, exclude=tried)
+            if not candidates:
+                if last_error is not None:
+                    # Surface the most recent provider error so callers see
+                    # WHY we ran out, not a generic "no providers."
+                    raise last_error
+                raise NoProvidersAvailable("no providers available to serve request")
+            provider = self._strategy.select(candidates, request)
+            assert provider is not None  # candidates non-empty
+            tried.add(provider.name)
 
-        start = time.monotonic()
-        try:
-            resp = await provider.chat(request)
-        except ProviderError as exc:
+            start = time.monotonic()
+            try:
+                resp = await retry_async(
+                    lambda p=provider: p.chat(request),
+                    self._retry_policy,
+                )
+            except ProviderError as exc:
+                latency_ms = (time.monotonic() - start) * 1000
+                self._record_outcome(
+                    provider,
+                    request.model,
+                    latency_ms,
+                    success=False,
+                    counts_against_breaker=exc.counts_against_breaker,
+                )
+                log.warning(
+                    "orchestrator.chat.failed",
+                    provider=provider.name,
+                    error_class=type(exc).__name__,
+                    will_fallback=exc.retryable,  # retryable here means "other providers might still help"
+                )
+                last_error = exc
+                # Non-retryable errors (4xx, auth) shouldn't trigger fallback —
+                # the request is bad in a way another provider won't fix.
+                if not exc.retryable:
+                    raise
+                continue
+
             latency_ms = (time.monotonic() - start) * 1000
-            self._strategy.record_outcome(provider.name, latency_ms, success=False)
-            log.warning(
-                "orchestrator.chat.error",
+            self._record_outcome(provider, request.model, latency_ms, success=True)
+            log.info(
+                "orchestrator.chat.ok",
                 provider=provider.name,
                 latency_ms=round(latency_ms, 1),
-                error_class=type(exc).__name__,
+                prompt_tokens=resp.usage.prompt_tokens,
+                completion_tokens=resp.usage.completion_tokens,
             )
-            raise
-        latency_ms = (time.monotonic() - start) * 1000
-        self._strategy.record_outcome(provider.name, latency_ms, success=True)
-        log.info(
-            "orchestrator.chat.ok",
-            provider=provider.name,
-            latency_ms=round(latency_ms, 1),
-            prompt_tokens=resp.usage.prompt_tokens,
-            completion_tokens=resp.usage.completion_tokens,
-        )
-        return resp
+            return resp
 
     async def stream(self, request: ChatRequest) -> AsyncIterator[ChatChunk]:
-        candidates = self._candidates(request)
-        provider = self._strategy.select(candidates, request)
-        if provider is None:
-            raise NoProvidersAvailable("no providers available to serve request")
+        """Streaming chat with pre-byte fallback.
 
-        # For streaming, "latency" is time-to-first-token. We record after the
-        # first chunk arrives (since that's what users feel). Full-stream
-        # latency goes to metrics in the observability commit.
-        start = time.monotonic()
-        first_chunk_seen = False
-        try:
-            async for chunk in provider.stream(request):
-                if not first_chunk_seen:
-                    ttft_ms = (time.monotonic() - start) * 1000
-                    self._strategy.record_outcome(provider.name, ttft_ms, success=True)
-                    first_chunk_seen = True
-                yield chunk
-        except ProviderError as exc:
-            if not first_chunk_seen:
-                # Failure before any bytes flowed — count as a hard failure.
+        We try providers in order until ONE successfully yields its first chunk.
+        Failures BEFORE the first yield are treated like non-streaming failures
+        (retry + fallback). Failures AFTER the first yield propagate to the
+        HTTP layer, which writes an error frame into the open SSE stream.
+        """
+        tried: set[str] = set()
+        last_error: ProviderError | None = None
+        # We pull the first chunk eagerly per attempt so we know whether the
+        # stream actually started before we commit to it.
+        while True:
+            candidates = self._live_candidates(request, exclude=tried)
+            if not candidates:
+                if last_error is not None:
+                    raise last_error
+                raise NoProvidersAvailable("no providers available to serve request")
+            provider = self._strategy.select(candidates, request)
+            assert provider is not None
+            tried.add(provider.name)
+
+            start = time.monotonic()
+            it = provider.stream(request)
+            try:
+                first_chunk = await it.__anext__()
+            except StopAsyncIteration:
+                # Provider yielded nothing. Treat as a failure → fallback.
+                self._record_outcome(
+                    provider, request.model, (time.monotonic() - start) * 1000, success=False
+                )
+                last_error = None  # no real error, just empty stream
+                continue
+            except ProviderError as exc:
                 latency_ms = (time.monotonic() - start) * 1000
-                self._strategy.record_outcome(provider.name, latency_ms, success=False)
-            log.warning(
-                "orchestrator.stream.error",
+                self._record_outcome(
+                    provider,
+                    request.model,
+                    latency_ms,
+                    success=False,
+                    counts_against_breaker=exc.counts_against_breaker,
+                )
+                log.warning(
+                    "orchestrator.stream.pre_byte_failure",
+                    provider=provider.name,
+                    error_class=type(exc).__name__,
+                )
+                last_error = exc
+                if not exc.retryable:
+                    raise
+                continue
+
+            # First byte received: commit. Record TTFT now; remaining errors
+            # surface as mid-stream errors to the caller.
+            ttft_ms = (time.monotonic() - start) * 1000
+            self._record_outcome(provider, request.model, ttft_ms, success=True)
+            log.info(
+                "orchestrator.stream.first_byte",
                 provider=provider.name,
-                error_class=type(exc).__name__,
+                ttft_ms=round(ttft_ms, 1),
             )
-            raise
+
+            yield first_chunk
+            async for chunk in it:
+                yield chunk
+            return

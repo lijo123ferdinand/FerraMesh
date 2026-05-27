@@ -24,6 +24,8 @@ from gateway.config import Settings, load_settings
 from gateway.observability.logging import configure_logging, get_logger
 from gateway.orchestrator import Orchestrator
 from gateway.providers.registry import build_providers
+from gateway.resilience.circuit_breaker import BreakerPolicy, BreakerRegistry
+from gateway.resilience.retry import RetryPolicy
 from gateway.routing.registry import build_strategy
 
 
@@ -54,7 +56,25 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.providers = providers
 
     strategy = build_strategy(settings.routing)
-    app.state.orchestrator = Orchestrator(providers=providers, strategy=strategy)
+    retry_policy = RetryPolicy(
+        max_attempts=settings.resilience.retry.max_attempts,
+        initial_backoff_ms=settings.resilience.retry.initial_backoff_ms,
+        max_backoff_ms=settings.resilience.retry.max_backoff_ms,
+        jitter=settings.resilience.retry.jitter,
+    )
+    breakers = BreakerRegistry(
+        BreakerPolicy(
+            failure_threshold=settings.resilience.circuit_breaker.failure_threshold,
+            recovery_timeout_sec=settings.resilience.circuit_breaker.recovery_timeout_sec,
+            half_open_max_calls=settings.resilience.circuit_breaker.half_open_max_calls,
+        )
+    )
+    app.state.orchestrator = Orchestrator(
+        providers=providers,
+        strategy=strategy,
+        retry_policy=retry_policy,
+        breakers=breakers,
+    )
 
     log.info(
         "startup",
@@ -62,6 +82,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         providers_loaded=list(providers.keys()),
         providers_configured=len(settings.providers),
         routing_strategy=strategy.name,
+        retry_max_attempts=retry_policy.max_attempts,
+        breaker_failure_threshold=settings.resilience.circuit_breaker.failure_threshold,
     )
 
     try:
