@@ -20,9 +20,13 @@ import os
 from pathlib import Path
 from typing import Any, Literal
 
-import yaml
 from pydantic import BaseModel, Field, field_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import (
+    BaseSettings,
+    PydanticBaseSettingsSource,
+    SettingsConfigDict,
+    YamlConfigSettingsSource,
+)
 
 
 class ServerConfig(BaseModel):
@@ -111,6 +115,28 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        """Source precedence (first wins): init kwargs > env > YAML file.
+
+        The earlier bug was passing YAML as init kwargs, which made the FILE
+        outrank env vars — so `FERRAMESH_CACHE__ENABLED=false` was silently
+        ignored when the YAML said true. Wiring YAML as a *lower-priority
+        source* fixes the contract: env always wins over the file.
+        """
+        sources: list[PydanticBaseSettingsSource] = [init_settings, env_settings]
+        yaml_path = os.environ.get("FERRAMESH_CONFIG_FILE")
+        if yaml_path and Path(yaml_path).exists():
+            sources.append(YamlConfigSettingsSource(settings_cls, yaml_file=yaml_path))
+        return tuple(sources)
+
     server: ServerConfig = ServerConfig()
     redis: RedisConfig = RedisConfig()
     rate_limit: RateLimitConfig = RateLimitConfig()
@@ -133,18 +159,13 @@ class Settings(BaseSettings):
 
 
 def load_settings(config_file: str | Path | None = None) -> Settings:
-    """Load settings from YAML, then layer env vars on top.
+    """Load settings: env vars override the YAML file (see
+    settings_customise_sources for the precedence rationale).
 
-    We do the YAML merge by hand (rather than via pydantic-settings'
-    YamlConfigSettingsSource) so the precedence is unambiguous and easy to
-    explain in a code review: file is the base, env wins.
+    `config_file` (if given) is exported to FERRAMESH_CONFIG_FILE so the
+    customised YAML source picks it up. This keeps the file-path plumbing in
+    one place — the env var — rather than splitting it across two mechanisms.
     """
-    path = config_file or os.environ.get("FERRAMESH_CONFIG_FILE")
-    file_data: dict[str, Any] = {}
-    if path:
-        p = Path(path)
-        if p.exists():
-            with p.open("r", encoding="utf-8") as fh:
-                file_data = yaml.safe_load(fh) or {}
-    # Settings() will read env vars; we pass file_data as the base.
-    return Settings(**file_data)
+    if config_file is not None:
+        os.environ["FERRAMESH_CONFIG_FILE"] = str(config_file)
+    return Settings()

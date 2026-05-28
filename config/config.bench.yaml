@@ -1,0 +1,64 @@
+# Benchmark config: isolates the cache's impact.
+#
+# - ONE mock provider, fixed 50ms latency, zero jitter, zero errors. We're
+#   measuring the GATEWAY, not provider variance — a noisy upstream would
+#   muddy the cache-on-vs-off comparison.
+# - Rate limiting OFF: we're measuring max throughput, not throttle behavior.
+#   (Rate-limit correctness is covered by the test suite, not the benchmark.)
+# - Cache ON here; the sweep toggles it OFF via FERRAMESH_CACHE__ENABLED=false
+#   so the same workload runs both ways.
+
+server:
+  host: 0.0.0.0
+  port: 8080
+
+redis:
+  url: redis://localhost:6379/0
+  pool_max_connections: 256
+
+rate_limit:
+  enabled: false
+
+cache:
+  enabled: true
+  similarity_threshold: 0.95
+  ttl_seconds: 3600
+  embedding_model: BAAI/bge-small-en-v1.5
+  embedding_dim: 384
+  index_name: ferramesh:cache:idx
+
+routing:
+  strategy: round_robin
+
+resilience:
+  retry:
+    max_attempts: 3
+    initial_backoff_ms: 100
+    max_backoff_ms: 5000
+    jitter: full
+  circuit_breaker:
+    failure_threshold: 5
+    recovery_timeout_sec: 30
+    half_open_max_calls: 2
+
+providers:
+  - name: mock-fast
+    type: mock
+    enabled: true
+    cost_per_1k_input_tokens: 0.001
+    cost_per_1k_output_tokens: 0.002
+    options:
+      base_latency_ms: 50
+      jitter_ms: 0
+      error_rate: 0.0
+      tokens_per_response: 64
+      inter_token_latency_ms: 10
+
+api_keys:
+  - key: demo-key-1
+    rate_limit_tokens_per_min: null
+
+observability:
+  log_level: WARNING   # quiet logs so logging isn't part of what we measure
+  log_format: json
+  metrics_enabled: true
