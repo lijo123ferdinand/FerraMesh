@@ -120,7 +120,7 @@ class RedisVectorIndex(VectorIndex):
 
     async def ensure_ready(self) -> None:
         from redis.commands.search.field import TagField, TextField, VectorField
-        from redis.commands.search.indexDefinition import IndexDefinition, IndexType
+        from redis.commands.search.index_definition import IndexDefinition, IndexType
 
         try:
             await self._redis.ft(self._index_name).info()

@@ -226,9 +226,19 @@ class Orchestrator:
         the stream finishes cleanly we store it. We never store a partial
         stream — caching a truncated answer would poison the cache.
         """
+        start = time.monotonic()
         if self._cache is not None:
             cached = await self._cache.lookup(request)
+            if self._metrics is not None:
+                self._metrics.record_cache(hit=cached is not None)
             if cached is not None:
+                if self._metrics is not None:
+                    self._metrics.record_request(
+                        provider="cache",
+                        outcome="ok",
+                        cache="hit",
+                        latency_sec=time.monotonic() - start,
+                    )
                 yield ChatChunk(
                     id=cached.id, model=cached.model, delta_content=cached.content
                 )
@@ -240,6 +250,9 @@ class Orchestrator:
                 )
                 return
 
+        # Miss path. _execute_stream records the per-provider request/token/
+        # latency metrics itself (it's the layer that knows which provider
+        # actually served). Here we only accumulate for the cache store.
         accumulated: list[str] = []
         model_seen = request.model
         chunk_id_seen = ""
@@ -319,6 +332,15 @@ class Orchestrator:
             # surface as mid-stream errors to the caller.
             ttft_ms = (time.monotonic() - start) * 1000
             self._record_outcome(provider, request.model, ttft_ms, success=True)
+            if self._metrics is not None:
+                # Latency here is TTFT, which for streaming is the meaningful
+                # number; total stream time is dominated by token count.
+                self._metrics.record_request(
+                    provider=provider.name,
+                    outcome="ok",
+                    cache="miss",
+                    latency_sec=ttft_ms / 1000.0,
+                )
             log.info(
                 "orchestrator.stream.first_byte",
                 provider=provider.name,
@@ -327,5 +349,11 @@ class Orchestrator:
 
             yield first_chunk
             async for chunk in it:
+                if chunk.usage is not None and self._metrics is not None:
+                    self._metrics.record_tokens(
+                        provider=provider.name,
+                        input_tokens=chunk.usage.prompt_tokens,
+                        output_tokens=chunk.usage.completion_tokens,
+                    )
                 yield chunk
             return
