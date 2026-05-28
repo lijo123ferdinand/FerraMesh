@@ -35,6 +35,7 @@ from collections.abc import AsyncIterator
 
 from gateway.cache.semantic import SemanticCache
 from gateway.observability.logging import get_logger
+from gateway.observability.metrics import Metrics
 from gateway.providers.base import Provider
 from gateway.providers.errors import ProviderError
 from gateway.providers.models import ChatChunk, ChatRequest, ChatResponse, TokenUsage
@@ -58,12 +59,14 @@ class Orchestrator:
         retry_policy: RetryPolicy | None = None,
         breakers: BreakerRegistry | None = None,
         cache: SemanticCache | None = None,
+        metrics: Metrics | None = None,
     ) -> None:
         self._providers = providers
         self._strategy = strategy
         self._retry_policy = retry_policy or RetryPolicy()
         self._breakers = breakers
         self._cache = cache
+        self._metrics = metrics
 
     # ---- candidate selection ----------------------------------------------
 
@@ -106,12 +109,48 @@ class Orchestrator:
         # Cache lookup happens BEFORE routing — a hit means we never touch a
         # provider, never spend tokens, never advance round-robin. That's the
         # whole point of the cache, and it's why lookup wraps the execution.
+        start = time.monotonic()
         if self._cache is not None:
             cached = await self._cache.lookup(request)
+            if self._metrics is not None:
+                self._metrics.record_cache(hit=cached is not None)
             if cached is not None:
+                if self._metrics is not None:
+                    self._metrics.record_request(
+                        provider="cache",
+                        outcome="ok",
+                        cache="hit",
+                        latency_sec=time.monotonic() - start,
+                    )
                 return cached
 
-        resp = await self._execute_chat(request)
+        try:
+            resp = await self._execute_chat(request)
+        except ProviderError as exc:
+            if self._metrics is not None:
+                self._metrics.record_provider_error(
+                    provider=exc.provider or "unknown", error_class=type(exc).__name__
+                )
+                self._metrics.record_request(
+                    provider=exc.provider or "unknown",
+                    outcome="error",
+                    cache="miss",
+                    latency_sec=time.monotonic() - start,
+                )
+            raise
+
+        if self._metrics is not None:
+            self._metrics.record_request(
+                provider=resp.provider_name or "unknown",
+                outcome="ok",
+                cache="miss",
+                latency_sec=time.monotonic() - start,
+            )
+            self._metrics.record_tokens(
+                provider=resp.provider_name or "unknown",
+                input_tokens=resp.usage.prompt_tokens,
+                output_tokens=resp.usage.completion_tokens,
+            )
 
         if self._cache is not None:
             # Store is fire-and-forget-ish: a failure to cache must NOT fail

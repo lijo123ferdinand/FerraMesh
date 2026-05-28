@@ -20,11 +20,14 @@ import redis.asyncio as redis_asyncio
 from fastapi import FastAPI
 
 from gateway.api.v1 import chat, health
+from gateway.api.v1 import metrics as metrics_route
 from gateway.cache.embeddings import FastEmbedEmbedder
 from gateway.cache.semantic import SemanticCache
 from gateway.cache.vector_index import RedisVectorIndex
 from gateway.config import Settings, load_settings
+from gateway.middleware.request_context import RequestContextMiddleware
 from gateway.observability.logging import configure_logging, get_logger
+from gateway.observability.metrics import Metrics
 from gateway.orchestrator import Orchestrator
 from gateway.providers.registry import build_providers
 from gateway.rate_limit.token_bucket import TokenBucketRateLimiter
@@ -93,12 +96,26 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             half_open_max_calls=settings.resilience.circuit_breaker.half_open_max_calls,
         )
     )
+    app.state.breakers = breakers
+
+    metrics = (
+        Metrics(
+            latency_buckets_sec=tuple(
+                b / 1000.0 for b in settings.observability.latency_buckets_ms
+            )
+        )
+        if settings.observability.metrics_enabled
+        else None
+    )
+    app.state.metrics = metrics
+
     app.state.orchestrator = Orchestrator(
         providers=providers,
         strategy=strategy,
         retry_policy=retry_policy,
         breakers=breakers,
         cache=cache,
+        metrics=metrics,
     )
 
     if settings.rate_limit.enabled:
@@ -149,8 +166,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     app.state.settings = settings
 
+    # Request-context middleware is pure-ASGI so it does NOT buffer streaming
+    # responses (Starlette's BaseHTTPMiddleware would, which is fatal for SSE).
+    app.add_middleware(RequestContextMiddleware)
+
     app.include_router(health.router)
     app.include_router(chat.router)
+    app.include_router(metrics_route.router)
 
     return app
 
