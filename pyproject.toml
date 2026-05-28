@@ -19,7 +19,12 @@ dependencies = [
     "structlog>=24.4",
     # redis-py supports RediSearch via the redis.commands.search namespace;
     # no separate redisearch package needed.
-    "redis[hiredis]>=5.2",
+    # Pinned <8: redis-py 8.0 defaults to RESP3, which changes FT.SEARCH result
+    # parsing and made the vector-cache KNN search silently return empty. The
+    # cache is validated against 7.x. (An unpinned >= let the Docker image float
+    # to 8.0.0 while the dev venv had 7.4.0 — the skew is exactly the kind of
+    # bug a version pin exists to prevent.)
+    "redis[hiredis]>=7.2,<8",
     "prometheus-client>=0.21",
     "httpx>=0.28",
     "openai>=1.55",

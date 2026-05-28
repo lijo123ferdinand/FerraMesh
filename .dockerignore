@@ -12,7 +12,8 @@ htmlcov
 tests
 load_test
 BENCHMARKS.md
-README.md
+# NOTE: README.md is NOT ignored — pyproject.toml references it as the package
+# readme, so setuptools needs it in the build context.
 .idea
 .vscode
 .DS_Store
