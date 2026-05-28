@@ -20,6 +20,9 @@ import redis.asyncio as redis_asyncio
 from fastapi import FastAPI
 
 from gateway.api.v1 import chat, health
+from gateway.cache.embeddings import FastEmbedEmbedder
+from gateway.cache.semantic import SemanticCache
+from gateway.cache.vector_index import RedisVectorIndex
 from gateway.config import Settings, load_settings
 from gateway.observability.logging import configure_logging, get_logger
 from gateway.orchestrator import Orchestrator
@@ -56,6 +59,26 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     providers = build_providers(settings.providers)
     app.state.providers = providers
 
+    cache: SemanticCache | None = None
+    if settings.cache.enabled:
+        embedder = FastEmbedEmbedder(
+            model_name=settings.cache.embedding_model,
+            dim=settings.cache.embedding_dim,
+        )
+        index = RedisVectorIndex(
+            redis_client,
+            index_name=settings.cache.index_name,
+            key_prefix="ferramesh:cache:",
+            dim=settings.cache.embedding_dim,
+        )
+        cache = SemanticCache(
+            index,
+            embedder,
+            similarity_threshold=settings.cache.similarity_threshold,
+            ttl_seconds=settings.cache.ttl_seconds,
+        )
+        await cache.ensure_ready()
+
     strategy = build_strategy(settings.routing)
     retry_policy = RetryPolicy(
         max_attempts=settings.resilience.retry.max_attempts,
@@ -75,6 +98,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         strategy=strategy,
         retry_policy=retry_policy,
         breakers=breakers,
+        cache=cache,
     )
 
     if settings.rate_limit.enabled:

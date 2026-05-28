@@ -33,10 +33,11 @@ from __future__ import annotations
 import time
 from collections.abc import AsyncIterator
 
+from gateway.cache.semantic import SemanticCache
 from gateway.observability.logging import get_logger
 from gateway.providers.base import Provider
 from gateway.providers.errors import ProviderError
-from gateway.providers.models import ChatChunk, ChatRequest, ChatResponse
+from gateway.providers.models import ChatChunk, ChatRequest, ChatResponse, TokenUsage
 from gateway.resilience.circuit_breaker import BreakerRegistry
 from gateway.resilience.retry import RetryPolicy, retry_async
 from gateway.routing.base import RoutingStrategy
@@ -56,11 +57,13 @@ class Orchestrator:
         *,
         retry_policy: RetryPolicy | None = None,
         breakers: BreakerRegistry | None = None,
+        cache: SemanticCache | None = None,
     ) -> None:
         self._providers = providers
         self._strategy = strategy
         self._retry_policy = retry_policy or RetryPolicy()
         self._breakers = breakers
+        self._cache = cache
 
     # ---- candidate selection ----------------------------------------------
 
@@ -100,6 +103,26 @@ class Orchestrator:
     # ---- public API --------------------------------------------------------
 
     async def chat(self, request: ChatRequest) -> ChatResponse:
+        # Cache lookup happens BEFORE routing — a hit means we never touch a
+        # provider, never spend tokens, never advance round-robin. That's the
+        # whole point of the cache, and it's why lookup wraps the execution.
+        if self._cache is not None:
+            cached = await self._cache.lookup(request)
+            if cached is not None:
+                return cached
+
+        resp = await self._execute_chat(request)
+
+        if self._cache is not None:
+            # Store is fire-and-forget-ish: a failure to cache must NOT fail
+            # the request the user already got a good answer for.
+            try:
+                await self._cache.store(request, resp)
+            except Exception as exc:
+                log.warning("cache.store_failed", error=str(exc))
+        return resp
+
+    async def _execute_chat(self, request: ChatRequest) -> ChatResponse:
         tried: set[str] = set()
         last_error: ProviderError | None = None
         while True:
@@ -154,6 +177,54 @@ class Orchestrator:
             return resp
 
     async def stream(self, request: ChatRequest) -> AsyncIterator[ChatChunk]:
+        """Cache-aware streaming.
+
+        On a cache HIT we synthesize a tiny stream (one content chunk + a
+        terminal chunk) so streaming clients get the same SSE shape they'd get
+        from a provider, just instantly.
+
+        On a MISS we stream from the provider AND accumulate the content; when
+        the stream finishes cleanly we store it. We never store a partial
+        stream — caching a truncated answer would poison the cache.
+        """
+        if self._cache is not None:
+            cached = await self._cache.lookup(request)
+            if cached is not None:
+                yield ChatChunk(
+                    id=cached.id, model=cached.model, delta_content=cached.content
+                )
+                yield ChatChunk(
+                    id=cached.id,
+                    model=cached.model,
+                    finish_reason="stop",
+                    usage=TokenUsage(),
+                )
+                return
+
+        accumulated: list[str] = []
+        model_seen = request.model
+        chunk_id_seen = ""
+        async for chunk in self._execute_stream(request):
+            if chunk.delta_content:
+                accumulated.append(chunk.delta_content)
+            model_seen = chunk.model or model_seen
+            chunk_id_seen = chunk.id or chunk_id_seen
+            yield chunk
+
+        # Stream completed without raising → safe to cache.
+        if self._cache is not None and accumulated:
+            full = ChatResponse(
+                id=chunk_id_seen or "stream",
+                model=model_seen,
+                content="".join(accumulated),
+                finish_reason="stop",
+            )
+            try:
+                await self._cache.store(request, full)
+            except Exception as exc:
+                log.warning("cache.store_failed", error=str(exc))
+
+    async def _execute_stream(self, request: ChatRequest) -> AsyncIterator[ChatChunk]:
         """Streaming chat with pre-byte fallback.
 
         We try providers in order until ONE successfully yields its first chunk.
