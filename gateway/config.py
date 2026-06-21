@@ -47,6 +47,10 @@ class RateLimitConfig(BaseModel):
 
 class CacheConfig(BaseModel):
     enabled: bool = True
+    # L1 exact-prompt cache (SHA-256 keyed Redis GET). Skips embedding on
+    # byte-identical prompts. Defaults on — pure win unless you're
+    # benchmarking the semantic tier in isolation.
+    exact_cache_enabled: bool = True
     similarity_threshold: float = Field(0.95, ge=0.0, le=1.0)
     ttl_seconds: int = 3600
     embedding_model: str = "BAAI/bge-small-en-v1.5"

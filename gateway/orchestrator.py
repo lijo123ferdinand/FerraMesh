@@ -70,17 +70,13 @@ class Orchestrator:
 
     # ---- candidate selection ----------------------------------------------
 
-    def _live_candidates(
-        self, request: ChatRequest, exclude: set[str]
-    ) -> list[Provider]:
+    def _live_candidates(self, request: ChatRequest, exclude: set[str]) -> list[Provider]:
         """Providers that the breaker permits and we haven't already tried."""
         out: list[Provider] = []
         for name, p in self._providers.items():
             if name in exclude:
                 continue
-            if self._breakers is not None and not self._breakers.get(
-                name, request.model
-            ).allow():
+            if self._breakers is not None and not self._breakers.get(name, request.model).allow():
                 continue
             out.append(p)
         return out
@@ -111,10 +107,12 @@ class Orchestrator:
         # whole point of the cache, and it's why lookup wraps the execution.
         start = time.monotonic()
         if self._cache is not None:
-            cached = await self._cache.lookup(request)
+            result = await self._cache.lookup(request)
             if self._metrics is not None:
-                self._metrics.record_cache(hit=cached is not None)
-            if cached is not None:
+                self._metrics.record_cache(hit=result.response is not None)
+                if result.response is not None:
+                    self._metrics.record_cache_tier(result.tier)
+            if result.response is not None:
                 if self._metrics is not None:
                     self._metrics.record_request(
                         provider="cache",
@@ -122,7 +120,7 @@ class Orchestrator:
                         cache="hit",
                         latency_sec=time.monotonic() - start,
                     )
-                return cached
+                return result.response
 
         try:
             resp = await self._execute_chat(request)
@@ -228,10 +226,13 @@ class Orchestrator:
         """
         start = time.monotonic()
         if self._cache is not None:
-            cached = await self._cache.lookup(request)
+            result = await self._cache.lookup(request)
             if self._metrics is not None:
-                self._metrics.record_cache(hit=cached is not None)
-            if cached is not None:
+                self._metrics.record_cache(hit=result.response is not None)
+                if result.response is not None:
+                    self._metrics.record_cache_tier(result.tier)
+            if result.response is not None:
+                cached = result.response
                 if self._metrics is not None:
                     self._metrics.record_request(
                         provider="cache",
@@ -239,9 +240,7 @@ class Orchestrator:
                         cache="hit",
                         latency_sec=time.monotonic() - start,
                     )
-                yield ChatChunk(
-                    id=cached.id, model=cached.model, delta_content=cached.content
-                )
+                yield ChatChunk(id=cached.id, model=cached.model, delta_content=cached.content)
                 yield ChatChunk(
                     id=cached.id,
                     model=cached.model,

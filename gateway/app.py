@@ -22,6 +22,7 @@ from fastapi import FastAPI
 from gateway.api.v1 import chat, health
 from gateway.api.v1 import metrics as metrics_route
 from gateway.cache.embeddings import FastEmbedEmbedder
+from gateway.cache.exact import ExactCache
 from gateway.cache.semantic import SemanticCache
 from gateway.cache.vector_index import RedisVectorIndex
 from gateway.config import Settings, load_settings
@@ -74,11 +75,21 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             key_prefix="ferramesh:cache:",
             dim=settings.cache.embedding_dim,
         )
+        exact = (
+            ExactCache(
+                redis_client,
+                key_prefix="ferramesh:cache:exact:",
+                ttl_seconds=settings.cache.ttl_seconds,
+            )
+            if settings.cache.exact_cache_enabled
+            else None
+        )
         cache = SemanticCache(
             index,
             embedder,
             similarity_threshold=settings.cache.similarity_threshold,
             ttl_seconds=settings.cache.ttl_seconds,
+            exact_cache=exact,
         )
         await cache.ensure_ready()
 
@@ -100,9 +111,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     metrics = (
         Metrics(
-            latency_buckets_sec=tuple(
-                b / 1000.0 for b in settings.observability.latency_buckets_ms
-            )
+            latency_buckets_sec=tuple(b / 1000.0 for b in settings.observability.latency_buckets_ms)
         )
         if settings.observability.metrics_enabled
         else None

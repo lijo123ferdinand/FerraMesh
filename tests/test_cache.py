@@ -88,12 +88,16 @@ async def test_store_then_lookup_identical_is_hit():
         ttl_seconds=60,
     )
     await cache.store(_req("what is the capital of france"), _resp("Paris"))
-    hit = await cache.lookup(_req("what is the capital of france"))
-    assert hit is not None
-    assert hit.content == "Paris"
-    assert hit.provider_name == "cache"
+    result = await cache.lookup(_req("what is the capital of france"))
+    assert result.response is not None
+    assert result.response.content == "Paris"
+    assert result.response.provider_name == "cache"
+    # Without an L1 cache wired in, an identical prompt falls through to the
+    # semantic tier and matches at similarity=1.0.
+    assert result.tier == "semantic"
+    assert result.similarity == pytest.approx(1.0, abs=1e-5)
     # Cache hits report zero token usage — they did no provider work.
-    assert hit.usage.total_tokens == 0
+    assert result.response.usage.total_tokens == 0
 
 
 async def test_lookup_different_prompt_is_miss():
@@ -104,8 +108,9 @@ async def test_lookup_different_prompt_is_miss():
         ttl_seconds=60,
     )
     await cache.store(_req("capital of france"), _resp("Paris"))
-    miss = await cache.lookup(_req("how do i bake sourdough bread"))
-    assert miss is None
+    result = await cache.lookup(_req("how do i bake sourdough bread"))
+    assert result.response is None
+    assert result.tier == "miss"
 
 
 async def test_lookup_empty_cache_is_miss():
@@ -115,7 +120,9 @@ async def test_lookup_empty_cache_is_miss():
         similarity_threshold=0.95,
         ttl_seconds=60,
     )
-    assert await cache.lookup(_req("anything")) is None
+    result = await cache.lookup(_req("anything"))
+    assert result.response is None
+    assert result.tier == "miss"
 
 
 # ---- threshold boundary ---------------------------------------------------
@@ -139,8 +146,9 @@ def _unit(theta: float) -> np.ndarray:
 async def test_threshold_excludes_just_below_and_includes_just_above():
     # stored at angle 0; query at an angle whose cosine ≈ 0.93.
     theta = float(np.arccos(0.93))
-    stored_text = "user: stored question"
-    query_text = "user: query question"
+    # SemanticCache._prompt_text prefixes "model: <name>\n" then "<role>: <content>".
+    stored_text = "model: m\nuser: stored question"
+    query_text = "model: m\nuser: query question"
     embedder = ScriptedEmbedder({stored_text: _unit(0.0), query_text: _unit(theta)})
 
     # threshold 0.95 → 0.93 similarity is a MISS.
@@ -153,15 +161,16 @@ async def test_threshold_excludes_just_below_and_includes_just_above():
     miss = await strict.lookup(
         ChatRequest(messages=[ChatMessage(role="user", content="query question")], model="m")
     )
-    assert miss is None
+    assert miss.response is None
 
     # Same data, threshold 0.90 → 0.93 similarity is a HIT.
     lax = SemanticCache(idx, embedder, similarity_threshold=0.90, ttl_seconds=60)
     hit = await lax.lookup(
         ChatRequest(messages=[ChatMessage(role="user", content="query question")], model="m")
     )
-    assert hit is not None
-    assert hit.content == "cached answer"
+    assert hit.response is not None
+    assert hit.response.content == "cached answer"
+    assert hit.tier == "semantic"
 
 
 def test_invalid_threshold_rejected():

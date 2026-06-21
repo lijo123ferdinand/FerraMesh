@@ -25,7 +25,7 @@ gateway/
   routing/           # round_robin, least_latency (EWMA), cost_aware
   resilience/        # retry (jitter modes) + circuit_breaker (per provider::model)
   rate_limit/        # token_bucket.py + token_bucket.lua (atomic across pods)
-  cache/             # embeddings (fastembed) + vector_index (InMemory|Redis) + semantic
+  cache/             # exact (L1, SHA-256 GET) + semantic (L2, embed+KNN) + embeddings + vector_index
   observability/     # metrics (per-app CollectorRegistry) + logging (structlog)
 config/              # example + bench YAML, prometheus.yml
 load_test/           # k6_chat.js, sse_harness.py, run_sweep.sh
@@ -92,9 +92,18 @@ Use the Makefile — `make help` lists everything. Common:
 - **`.dockerignore` deliberately does NOT exclude `README.md`** — setuptools
   needs it because `pyproject.toml` declares it as the package readme. If you
   edit `.dockerignore`, keep that comment.
-- **fastembed is CPU-bound and runs in a thread executor.** It is the
-  throughput ceiling of the semantic cache (~260 req/s on 8 cores per
-  BENCHMARKS.md). Any "make the cache faster" work should start here.
+- **fastembed is CPU-bound and runs in a thread executor.** It WAS the
+  throughput ceiling of the semantic cache (~260 req/s on 8 cores). The L1
+  exact-prompt tier (`cache/exact.py`) now bypasses it on identical prompts
+  and after L2-hit promotion — ~99.95% L1 hit rate on the BENCHMARKS workload,
+  ~830 req/s. Embedding is still the ceiling for *novel*-prompt traffic that
+  has to flow through L2.
+- **L2 hits promote into L1.** When `SemanticCache.lookup` returns a semantic
+  hit, it writes the response into L1 under the current prompt's exact key.
+  Without that promotion, prompts that semantically overlap an existing L2
+  entry never earn their own L1 key and pay embedding cost forever. Test:
+  `test_l2_hit_promotes_to_l1`. Don't remove the promotion without a strong
+  reason.
 - **Local Docker buildkit on this machine was wedged** ("snapshot does not
   exist") and `buildx` isn't installed. Workaround:
   `DOCKER_BUILDKIT=0 COMPOSE_DOCKER_CLI_BUILD=0 docker compose build`.

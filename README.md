@@ -137,7 +137,7 @@ gateway/
   middleware/{auth,rate_limit,request_context}.py
   routing/{base,round_robin,least_latency,cost_aware,registry}.py
   providers/{base,mock,openai_provider,anthropic_provider,errors,models,registry}.py
-  cache/{semantic,embeddings,vector_index}.py
+  cache/{semantic,exact,embeddings,vector_index}.py    # L1 exact + L2 semantic
   resilience/{retry,circuit_breaker}.py
   rate_limit/{token_bucket.py, token_bucket.lua}
   observability/{logging,metrics}.py
@@ -155,8 +155,9 @@ gateway/
 | **Orchestrator owns the lifecycle** | Cache → breaker filter → route → retry → fallback → store lives in one class. The HTTP layer stays thin; resilience logic is testable without FastAPI. | A single ~360-line file — but cohesive, not a god-file. |
 | **Rate limit = Redis Lua token-bucket** | Atomic read-refill-check-write across N pods. A naive in-memory counter gives each pod its own count → an N-pod deploy honors N× the limit. | Adds a Redis round-trip per request; pre-deducts an *estimate* (no post-call reconciliation — see scale section). |
 | **Bucket denominated in tokens, not requests** | LLM cost scales with tokens; a 4000-token call shouldn't bill like a 1-token one. | Need a pre-call token estimate (chars/4 + max_tokens). |
-| **Semantic cache in RediSearch HNSW** | One datastore for cache + rate limit → simple compose. HNSW is sub-linear (FLAT would be O(N)). | Approximate recall (fine — we already accept staleness via threshold); not as scalable as a dedicated vector DB at billions of vectors. |
-| **Local ONNX embeddings (fastembed/BGE)** | Runs offline, no API key, ~50 MB (vs ~2 GB for torch+sentence-transformers). | CPU-bound; under load the embedding becomes the throughput ceiling (measured — see BENCHMARKS.md). |
+| **Two-tier cache: L1 exact + L2 semantic** | L1 is a SHA-256-keyed Redis GET that skips the embedder on identical prompts (the common case — FAQ replay, agent loops, retry storms). L2 catches paraphrases. On an L2 hit we promote the response into L1 under the new prompt's exact key, so the next identical request bypasses embedding too. **Lifted measured throughput from ~260 to ~830 req/s.** | Two tiers to reason about; L1 stores duplicate metadata. The "promote on L2 hit" decision permanently associates a prompt with its neighbor's response — same behavior as before, just cheaper. |
+| **Semantic (L2) cache in RediSearch HNSW** | One datastore for cache + rate limit → simple compose. HNSW is sub-linear (FLAT would be O(N)). | Approximate recall (fine — we already accept staleness via threshold); not as scalable as a dedicated vector DB at billions of vectors. |
+| **Local ONNX embeddings (fastembed/BGE)** | Runs offline, no API key, ~50 MB (vs ~2 GB for torch+sentence-transformers). | CPU-bound. With L1 in front of L2 the embedder is bypassed on >99% of hits in the benchmark; without L1 it was the throughput ceiling (see BENCHMARKS.md). |
 | **Configurable similarity threshold + TTL** | 0.95 default is conservative (few false positives). Lower → more hits, more staleness risk. | The hit-rate/staleness curve is workload-specific; we expose the knobs and measure them. |
 | **Circuit breaker per `(provider, model)`** | `gpt-4o` being down ≠ `gpt-4o-mini` down. Per-provider keys over-trip and remove healthy capacity. | Slightly larger breaker registry (trivial). |
 | **Retry AND circuit breaker (different layers)** | Retry = per-request, transient blips. Breaker = cross-request, stops hammering a dead provider. Only-retry burns N attempts on a dead provider every request; only-breaker turns a single blip into a user-visible error. | Two mechanisms to reason about — but they compose cleanly. |
@@ -189,7 +190,9 @@ gateway/
 
 - **Prometheus** at `/metrics`: `ferramesh_requests_total{provider,outcome,cache}`,
   `ferramesh_request_latency_seconds`, `ferramesh_tokens_total{provider,direction}`,
-  `ferramesh_cache_lookups_total{result}`, `ferramesh_provider_errors_total{provider,error_class}`,
+  `ferramesh_cache_lookups_total{result}`, `ferramesh_cache_tier_hits_total{tier}`
+  (L1 vs L2 split — useful to know whether the embedder is on the hot path),
+  `ferramesh_provider_errors_total{provider,error_class}`,
   `ferramesh_circuit_breaker_state` (sampled at scrape time).
 - **Structured JSON logs** via structlog; every log line in a request carries the
   same `request_id` (bound into contextvars by the ASGI middleware), so you can
@@ -220,12 +223,15 @@ concurrency if you have k6 installed.
 
 Roughly in priority order, informed by the benchmark findings:
 
-1. **Get the embedding off the hot path.** The benchmarks show the cache's
-   throughput ceiling (~260 req/s here) is the *embedding*, not the provider.
-   Fixes: (a) cache the `prompt → embedding` map so identical prompts skip
-   re-embedding; (b) batch embeddings across concurrent requests; (c) move
-   embedding to a dedicated GPU service or ONNX-on-GPU; (d) make the cache
-   lookup optional per-route so latency-critical, low-hit-rate traffic skips it.
+1. **Embedding throughput, for the cases L1 doesn't catch.** The L1 exact-prompt
+   tier (shipped — `gateway/cache/exact.py`) already takes the embedder off the
+   hot path for repeated prompts, lifting measured throughput from ~260 to
+   ~830 req/s in the bench. The remaining ceiling is novel-prompt traffic,
+   which still goes to L2 and pays the embedding CPU cost. Options if that
+   matters for your workload: (a) batch embeddings across concurrent requests;
+   (b) move embedding to a dedicated GPU service or ONNX-on-GPU; (c) make the
+   cache lookup optional per-route so latency-critical, low-hit-rate traffic
+   skips it.
 2. **Move the vector cache to a dedicated store** (Qdrant/Weaviate/pgvector)
    once entries exceed what RediSearch HNSW serves comfortably. The
    `VectorIndex` interface already isolates this — it's one new class.

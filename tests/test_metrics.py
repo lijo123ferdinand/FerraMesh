@@ -38,9 +38,7 @@ def _metric_value(metrics: Metrics, name: str, labels: dict[str, str]) -> float:
 async def test_chat_records_request_and_token_metrics():
     metrics = Metrics()
     provider = MockProvider("p", base_latency_ms=0, jitter_ms=0, tokens_per_response=7)
-    orch = Orchestrator(
-        providers={"p": provider}, strategy=RoundRobinStrategy(), metrics=metrics
-    )
+    orch = Orchestrator(providers={"p": provider}, strategy=RoundRobinStrategy(), metrics=metrics)
     await orch.chat(_req())
 
     assert (
@@ -52,9 +50,7 @@ async def test_chat_records_request_and_token_metrics():
         == 1.0
     )
     assert (
-        _metric_value(
-            metrics, "ferramesh_tokens_total", {"provider": "p", "direction": "output"}
-        )
+        _metric_value(metrics, "ferramesh_tokens_total", {"provider": "p", "direction": "output"})
         == 7.0
     )
 
@@ -79,6 +75,8 @@ async def test_cache_hit_metric_and_skips_provider_request_label():
 
     assert _metric_value(metrics, "ferramesh_cache_lookups_total", {"result": "miss"}) == 1.0
     assert _metric_value(metrics, "ferramesh_cache_lookups_total", {"result": "hit"}) == 1.0
+    # No exact_cache wired in → the hit is served by the semantic tier.
+    assert _metric_value(metrics, "ferramesh_cache_tier_hits_total", {"tier": "semantic"}) == 1.0
     # The hit is attributed to provider="cache".
     assert (
         _metric_value(

@@ -13,6 +13,7 @@ What we measure (mapped to the requirement list):
   - per-request latency      → request_latency_seconds (Histogram, by provider)
   - token counts             → tokens_total (Counter, by provider + direction)
   - cache hit/miss           → cache_lookups_total (Counter, by result)
+  - cache tier (L1 vs L2)    → cache_tier_hits_total (Counter, by tier)
   - provider used            → requests_total label `provider`
   - error class              → provider_errors_total (Counter, by error_class)
   - breaker visibility       → circuit_breaker_state (Gauge)
@@ -62,6 +63,12 @@ class Metrics:
             ["result"],  # hit | miss
             registry=self.registry,
         )
+        self.cache_tier_hits_total = Counter(
+            "ferramesh_cache_tier_hits_total",
+            "Cache hits broken down by tier (which layer served the request).",
+            ["tier"],  # exact | semantic
+            registry=self.registry,
+        )
         self.provider_errors_total = Counter(
             "ferramesh_provider_errors_total",
             "Provider errors, by provider and error class.",
@@ -100,6 +107,10 @@ class Metrics:
 
     def record_cache(self, hit: bool) -> None:
         self.cache_lookups_total.labels(result="hit" if hit else "miss").inc()
+
+    def record_cache_tier(self, tier: str) -> None:
+        """Only called on hits. `tier` is "exact" or "semantic"."""
+        self.cache_tier_hits_total.labels(tier=tier).inc()
 
     def record_provider_error(self, provider: str, error_class: str) -> None:
         self.provider_errors_total.labels(provider=provider, error_class=error_class).inc()

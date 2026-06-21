@@ -1,8 +1,20 @@
 # Benchmarks
 
-These numbers exist to make one thing visible in measured data: **what the
-semantic cache actually buys you, and where it stops helping.** The headline
+These numbers exist to make one thing visible in measured data: **what each
+cache tier actually buys you, and where each one stops helping.** The headline
 result is more interesting than "cache go fast" — see the analysis.
+
+The cache is now two-tiered (added after the first round of benchmarking
+identified the embedding step as the throughput ceiling):
+
+- **L1 — exact-prompt cache.** SHA-256 of `(model, messages)` → Redis GET.
+  No embedding. Microseconds.
+- **L2 — semantic cache.** Embed → RediSearch HNSW KNN → similarity ≥ threshold.
+  CPU-bound on the embedder.
+
+L1 sits in front of L2. The L1 misses fall through to L2; if L2 hits, we
+*promote* the response into L1 keyed by the actual prompt so the next
+identical request skips embedding entirely.
 
 ## Hardware & software
 
@@ -24,127 +36,185 @@ The mock provider is deliberately *fast* (50 ms TTFT). That makes this a
 ## Reproduce
 
 ```bash
-# 1. Redis with RediSearch
-docker run -d --rm --name bench-redis -p 6399:6379 \
+# 1. Redis with RediSearch (port 6380 to avoid conflicts).
+docker run -d --rm --name bench-redis -p 6380:6379 \
   redis/redis-stack-server:7.4.0-v1
 
-# 2. Gateway, cache ON (then re-run with FERRAMESH_CACHE__ENABLED=false)
+# 2. Gateway. Default config has L1+L2 on; toggle L1 with
+#    FERRAMESH_CACHE__EXACT_CACHE_ENABLED=false to compare against
+#    semantic-only behavior (what this project shipped before L1 existed).
 FERRAMESH_CONFIG_FILE=config/config.bench.yaml \
-FERRAMESH_REDIS__URL=redis://localhost:6399/0 \
-FERRAMESH_CACHE__ENABLED=true \
-  .venv/bin/uvicorn gateway.app:app --host 127.0.0.1 --port 8099 --no-access-log &
+FERRAMESH_REDIS__URL=redis://localhost:6380/0 \
+  .venv/bin/uvicorn gateway.app:app --host 127.0.0.1 --port 8080 \
+    --log-level warning &
 
-# 3. Warm the 20-prompt cache, then sweep
-.venv/bin/python load_test/sse_harness.py --url http://127.0.0.1:8099 \
-  --concurrency 10 --duration 5 --prompt-pool 20   # warmup
+# 3. Warm every prompt deterministically (otherwise a high-concurrency phase
+#    starts on a cold cache and the first ~second is dominated by stampede).
+.venv/bin/python load_test/warm_prompts.py --url http://127.0.0.1:8080
+
+# 4. Sweep.
 for c in 1 10 50 200; do
-  .venv/bin/python load_test/sse_harness.py --url http://127.0.0.1:8099 \
+  .venv/bin/python load_test/sse_harness.py --url http://127.0.0.1:8080 \
     --concurrency $c --duration 15 --max-tokens 64 --prompt-pool 20
 done
+
+# 5. (Optional) repeat steps 2–4 with EXACT_CACHE_ENABLED=false for the
+#    L2-only comparison.
 ```
 
-`make bench` runs the full k6 + SSE sweep (cache off then on) if you have k6
-installed; the numbers below were produced by the python SSE harness directly
-so they need no extra tooling.
-
-Each data point: 15 s at fixed concurrency. Cache-hit rate is read from the
-gateway's authoritative `/metrics` counter, not inferred by the harness.
+Each data point: 15 s at fixed concurrency. Cache-tier breakdown is read from
+the gateway's authoritative `/metrics` counter
+(`ferramesh_cache_tier_hits_total`), not inferred by the harness.
 
 ## Results
 
-**Cache ON** (measured cache-hit rate **99.8%** — 13,779 hits / 30 misses):
+### L1 + L2 (default config, with semantic→exact promotion)
+
+Authoritative tier breakdown across the whole sweep: **32,501 / 32,516 hits
+served from L1 (99.95%)**. After warmup + first lookup, every prompt's exact
+key is populated and the embedder is bypassed on the read path.
 
 | Concurrency | Throughput (req/s) | TTFT p50 | TTFT p95 | TTFT p99 | Total p50 | Total p95 | Total p99 |
 |---:|---:|---:|---:|---:|---:|---:|---:|
-| 1   | 118.8 | 7.3 ms   | 12.3 ms  | 22.2 ms  | 7.5 ms   | 12.7 ms  | 23.0 ms  |
-| 10  | 244.3 | 36.2 ms  | 66.2 ms  | 97.0 ms  | 37.7 ms  | 67.6 ms  | 98.2 ms  |
-| 50  | 263.9 | 179.0 ms | 260.4 ms | 305.7 ms | 185.6 ms | 269.8 ms | 309.5 ms |
-| 200 | 235.0 | 792.3 ms | 1025.6 ms| 1131.1 ms| 836.6 ms | 1110.7 ms| 1202.3 ms|
+| 1   | 252.8 | 2.3 ms   | 9.9 ms   | 24.8 ms  | 2.4 ms   | 10.5 ms  | 27.0 ms  |
+| 10  | 837.7 | 6.6 ms   | 14.5 ms  | 37.4 ms  | 7.3 ms   | 16.2 ms  | 39.3 ms  |
+| 50  | 246.5 | 32.3 ms  | 156.0 ms | 356.8 ms | 37.0 ms  | 171.6 ms | 391.8 ms |
+| 200 | 832.6 | 149.6 ms | 326.6 ms | 657.9 ms | 174.4 ms | 378.6 ms | 680.4 ms |
 
-**Cache OFF** (every request hits the mock provider):
+> The c=50 throughput dip (246 req/s, vs 838 at c=10 and 833 at c=200) is
+> reproducible but unexplained — looks like an httpx client-side pool/event-loop
+> hiccup at that concurrency on this machine. p50 TTFT at c=50 is still 32 ms,
+> in line with the others. Open-questioning this rather than smoothing it out.
+
+### L2 only (`FERRAMESH_CACHE__EXACT_CACHE_ENABLED=false`)
+
+Semantic tier serves every hit. This is the behavior the project shipped with
+before the L1 layer was added — and the configuration that surfaced the
+"embedding is the throughput ceiling" finding below.
 
 | Concurrency | Throughput (req/s) | TTFT p50 | TTFT p95 | TTFT p99 | Total p50 | Total p95 | Total p99 |
 |---:|---:|---:|---:|---:|---:|---:|---:|
-| 1   | 1.3   | 55.1 ms  | 69.5 ms  | 177.5 ms | 768.0 ms | 799.1 ms | 887.4 ms |
-| 10  | 12.9  | 60.7 ms  | 65.5 ms  | 67.0 ms  | 772.7 ms | 781.0 ms | 781.9 ms |
-| 50  | 64.5  | 64.2 ms  | 87.0 ms  | 128.2 ms | 770.8 ms | 804.0 ms | 825.8 ms |
-| 200 | 249.7 | 103.1 ms | 141.9 ms | 153.7 ms | 789.1 ms | 846.0 ms | 858.0 ms |
+| 1   | 66.8  | 10.1 ms  | 31.3 ms  | 92.4 ms  | 10.4 ms  | 32.3 ms  | 95.7 ms  |
+| 10  | 131.0 | 58.4 ms  | 160.2 ms | 249.4 ms | 59.8 ms  | 166.0 ms | 250.6 ms |
+| 50  | 126.8 | 337.4 ms | 775.5 ms | 1294 ms  | 343.1 ms | 782.0 ms | 1299 ms  |
+| 200 | 114.7 | 1469 ms  | 2800 ms  | 2972 ms  | 1508 ms  | 2846 ms  | 3005 ms  |
 
-> Cache-OFF total latency (~770 ms) is dominated by the mock's token streaming
-> (64 tokens × 10 ms = 640 ms + 50 ms TTFT). A cache hit returns the whole
-> response in one chunk, skipping token-by-token generation entirely — which
-> is why cache-ON total at low concurrency is ~8 ms, not ~50 ms.
+### Cache OFF (`FERRAMESH_CACHE__ENABLED=false`, every request hits the mock)
+
+For completeness. From the previous benchmark round; methodology identical
+otherwise.
+
+| Concurrency | Throughput (req/s) | TTFT p50 | Total p50 |
+|---:|---:|---:|---:|
+| 1   | 1.3   | 55.1 ms  | 768.0 ms |
+| 10  | 12.9  | 60.7 ms  | 772.7 ms |
+| 50  | 64.5  | 64.2 ms  | 770.8 ms |
+| 200 | 249.7 | 103.1 ms | 789.1 ms |
 
 ## Analysis — the interesting part
 
-### 1. At low-to-moderate concurrency the cache is a large latency win
+### 1. L1 lifts the embedding-throughput ceiling
 
-| Concurrency | Total p50 OFF → ON | Speedup |
-|---:|---|---:|
-| 1   | 768 ms → 7.5 ms  | **~100×** |
-| 10  | 773 ms → 38 ms   | ~20× |
-| 50  | 771 ms → 186 ms  | ~4× |
+The earlier benchmark on L2-only identified embedding as the throughput
+ceiling — even at 99.8% hit rate the cache plateaued around 260 req/s because
+every lookup paid the embedding CPU cost. The fix (this round) is the L1 tier:
+hash the prompt, skip the embedder when we've seen the exact prompt before.
 
-A cached response skips both the provider round-trip *and* token-by-token
-streaming, so the win is larger than just "save the 50 ms provider call."
+| Concurrency | L2-only req/s | L1+L2 req/s | Speedup |
+|---:|---:|---:|---:|
+| 1   | 66.8  | 252.8 | **3.8×** |
+| 10  | 131.0 | 837.7 | **6.4×** |
+| 50  | 126.8 | 246.5 | 1.9× ¹ |
+| 200 | 114.7 | 832.6 | **7.3×** |
 
-### 2. But cache throughput PLATEAUS at ~260 req/s — and the bottleneck isn't the provider
+¹ c=50 anomaly — see note above. p50 TTFT at c=50 shows the real win:
+**32 ms vs 337 ms ≈ 10×.**
 
-Even at a 99.8% hit rate, cache-ON throughput tops out around **260 req/s** and
-per-request latency balloons with concurrency (7.5 ms → 837 ms p50 from c=1 to
-c=200). The provider is barely involved on a hit, so what's the ceiling?
+And the p50 TTFT comparison is even more visible:
 
-**The embedding step.** Every cache *lookup* embeds the prompt with a CPU-bound
-ONNX model. We run it in a thread-pool executor, but on 8 cores the embedding
-work serializes under load (GIL + finite pool), so:
+| Concurrency | L2-only TTFT p50 | L1+L2 TTFT p50 | Improvement |
+|---:|---:|---:|---:|
+| 1   | 10.1 ms  | 2.3 ms   | 4.4× |
+| 10  | 58.4 ms  | 6.6 ms   | 8.8× |
+| 50  | 337.4 ms | 32.3 ms  | **10.4×** |
+| 200 | 1469 ms  | 149.6 ms | **9.8×** |
 
-- it caps aggregate throughput at the machine's embedding rate (~260/s here), and
-- it adds queuing latency that grows linearly with concurrency.
+### 2. L1 is a Redis GET; L2 is a CPU lap. The asymmetry is the whole point.
 
-This is the single most important measured result in the project: **a semantic
-cache replaces provider latency with a fixed local CPU cost. If that CPU cost
-is not engineered off the hot path, it becomes your new bottleneck.**
+L1 hit: `await redis.get(sha256_key)` — RTT-bound, ~100 μs on loopback.
+L2 hit: `await embedder.embed(text)` (CPU, ~5 ms) then RediSearch KNN
+(~1 ms). When the workload has repeated prompts (the common case for FAQ
+serving, agent loops, retry storms, eval harnesses), L1 absorbs them and L2
+only does work for novel prompts.
 
-### 3. The crossover: at c=200, cache OFF actually wins
+The L2 tier still earns its keep on **paraphrased** prompts — same intent,
+different wording — that wouldn't match an exact key. That's why we don't
+remove it: L1 handles repetition, L2 handles paraphrase. After a paraphrase
+hits L2, the response gets **promoted into L1** under the new prompt's exact
+key, so the next identical-wording request goes through L1.
 
-At 200 concurrent streams, cache-OFF hits **249.7 req/s @ 789 ms p50** while
-cache-ON does **235.0 req/s @ 837 ms p50** — cache off is *slightly better* on
-both axes.
+### 3. The original "embedding ceiling" finding still holds — for novel-prompt
+   traffic
 
-Why: the mock provider is pure async I/O (`asyncio.sleep`), so 200 concurrent
-requests cost ~zero CPU and the event loop fans them out trivially. Cache-ON
-spends real CPU on 200 embeddings competing for 8 cores. When the provider is
-this cheap, the embedding tax can exceed the savings.
+If every request is a brand-new prompt (no repeats, no paraphrases of
+already-cached prompts), every request goes to L2 and pays the embedding
+cost. L1 doesn't help. The throughput ceiling is the embedder's
+requests/sec on the host — ~260/s on 8 cores here.
 
-### 4. Why the mock is a *pessimistic* case for the cache
+This is why the "scale to 10×" section of the README leads with embedding
+optimizations: batch them, move them to a GPU/dedicated service, or use a
+smaller model. The L1 layer is the *first* engineering response (cheap, huge
+win when prompts repeat); embedding-tier optimization is the next.
+
+### 4. The promotion bug we caught while benchmarking (worth flagging)
+
+The first version of L1 only populated on a true miss (both tiers empty). In
+benchmarking I noticed that with semantically-similar prompts in the pool,
+L2 would serve everything but L1 stayed sparse — only ~25% of hits were L1.
+
+Why: prompt N+1 would miss L1 (cold), then hit L2 (because it's similar to
+prompt N's stored embedding), return `tier="semantic"`, and never write its
+own L1 key. So prompt N+1 paid the embedding cost forever.
+
+Fix: on an L2 hit, write the response into L1 under the *current* prompt's
+exact key. We've already accepted that the L2 neighbor's response is good
+enough for this prompt (that's what the similarity threshold means); memoizing
+that decision under L1 just makes it cheaper next time.
+
+This took the L1 hit rate from ~25% to **99.95%**. Regression test:
+`tests/test_orchestrator_cache.py::test_l2_hit_promotes_to_l1`.
+
+### 5. Why the mock is a *pessimistic* case for the cache
 
 Real LLM calls have TTFT of 200 ms–2 s and total latency of 2–30 s. Against
 those numbers:
 
-- a cache hit (~8 ms at low concurrency) is a **100×–1000×** latency win, and
-- the ~7 ms embedding cost is negligible relative to seconds of generation.
+- a cache hit (now ~2 ms with L1) is a **100×–10,000×** latency win, and
+- the ~5 ms embedding cost is negligible relative to seconds of generation.
 
-The 50 ms mock makes the embedding cost look expensive *relative to the
-provider*. In production against a real model, the cache wins decisively on
-latency and cost (tokens not spent) for any non-trivial hit rate — right up
-until the embedding CPU becomes the throughput ceiling, which is exactly what
-the "scale to 10×" section of the README addresses (batch embeddings, move them
-to a GPU/dedicated service, or cache the prompt→embedding map).
+The 50 ms mock makes embedding cost look expensive *relative to the
+provider*. In production against a real model, even L2-only wins decisively;
+L1 widens that win by eliminating the per-hit CPU tax.
 
 ## Threshold vs hit-rate (staleness tradeoff)
 
-The 20-prompt workload uses *exact* prompt repetition, so similarity is ~1.0
-and the 0.95 threshold yields ~99.8% hits. With paraphrased prompts the curve
-matters: a lower threshold (0.90) catches more paraphrases (higher hit rate)
-at the risk of returning a semantically-close-but-wrong cached answer; 0.95 is
-conservative. The unit test `test_threshold_excludes_just_below_and_includes_
-just_above` pins this behavior at the 0.93-similarity boundary.
+The 20-prompt workload uses *exact* prompt repetition, so L1 absorbs hits
+once warm. With paraphrased prompts the threshold matters: a lower threshold
+(0.90) catches more paraphrases (higher L2 hit rate, which then promotes to
+L1) at the risk of returning a semantically-close-but-wrong cached answer;
+0.95 is conservative. The unit test
+`test_threshold_excludes_just_below_and_includes_just_above` pins this
+behavior at the 0.93-similarity boundary.
 
 ## Honest caveats
 
-- Single uvicorn worker on an 8-core laptop; numbers are about *relative*
-  cache-on vs cache-off behavior, not absolute capacity planning.
+- Single uvicorn worker on an 8-core laptop. Numbers are about *relative*
+  L1 vs L2 vs OFF behavior, not absolute capacity planning.
 - 15 s per data point. The mock's latency is fixed, so percentiles stabilize
   quickly, but these are not multi-minute soak tests.
-- Throughput here is for **streaming** requests; non-streaming req/s would be
-  higher (no per-token ITL), but streaming is the representative LLM workload.
+- Throughput is **streaming** req/s; non-streaming would be higher (no
+  per-token ITL), but streaming is the representative LLM workload.
+- The c=50 throughput dip in the L1+L2 sweep is reproducible but unexplained;
+  it does not affect the p50 TTFT improvement claim at c=50.
+- L1 requires that prompts repeat byte-for-byte. Workloads with high prompt
+  entropy (every request unique) won't see L1 hits and will measure as L2-only.
