@@ -84,8 +84,26 @@ class CircuitBreaker:
             self._half_open_successes = 0
         return self._state
 
+    def can_allow(self) -> bool:
+        """Would `allow()` say yes? Reserves nothing, so it is safe for listing
+        candidates that may not be picked."""
+        s = self.state
+        if s is BreakerState.HALF_OPEN:
+            return self._half_open_calls < self._policy.half_open_max_calls
+        return s is BreakerState.CLOSED
+
+    def release(self) -> None:
+        """Give back a probe slot whose request said nothing about provider health
+        (client error, or the caller went away)."""
+        if self._state is BreakerState.HALF_OPEN and self._half_open_calls > 0:
+            self._half_open_calls -= 1
+
     def allow(self) -> bool:
-        """Return True iff a request is allowed through right now."""
+        """Return True iff a request is allowed through right now.
+
+        In HALF_OPEN this RESERVES a probe slot. Call it only for a request that is
+        about to be sent, and follow it with on_success, on_failure or release.
+        """
         s = self.state
         if s is BreakerState.CLOSED:
             return True

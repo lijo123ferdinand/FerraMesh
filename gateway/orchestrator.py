@@ -76,10 +76,28 @@ class Orchestrator:
         for name, p in self._providers.items():
             if name in exclude:
                 continue
-            if self._breakers is not None and not self._breakers.get(name, request.model).allow():
+            if self._breakers is not None and not self._breakers.get(
+                name, request.model
+            ).can_allow():
                 continue
             out.append(p)
         return out
+
+    def _reserve(self, provider: Provider, model: str) -> None:
+        """Take the half-open probe slot for the ONE provider we are about to call.
+
+        Listing and reserving are separate steps on purpose: reserving for every
+        candidate would drain the slots of providers that never get the request.
+        No await sits between the two, so the slot can't be taken in between.
+        """
+        if self._breakers is not None:
+            self._breakers.get(provider.name, model).allow()
+
+    def _release(self, provider: Provider, model: str) -> None:
+        """Undo _reserve when the attempt ended with no verdict on the provider:
+        the caller disconnected, or our own code raised."""
+        if self._breakers is not None:
+            self._breakers.get(provider.name, model).release()
 
     def _record_outcome(
         self,
@@ -98,6 +116,8 @@ class Orchestrator:
             breaker.on_success()
         elif counts_against_breaker:
             breaker.on_failure()
+        else:
+            breaker.release()
 
     # ---- public API --------------------------------------------------------
 
@@ -173,6 +193,7 @@ class Orchestrator:
             provider = self._strategy.select(candidates, request)
             assert provider is not None  # candidates non-empty
             tried.add(provider.name)
+            self._reserve(provider, request.model)
 
             start = time.monotonic()
             try:
@@ -201,6 +222,9 @@ class Orchestrator:
                 if not exc.retryable:
                     raise
                 continue
+            except BaseException:  # includes CancelledError and GeneratorExit
+                self._release(provider, request.model)
+                raise
 
             latency_ms = (time.monotonic() - start) * 1000
             self._record_outcome(provider, request.model, latency_ms, success=True)
@@ -296,6 +320,7 @@ class Orchestrator:
             provider = self._strategy.select(candidates, request)
             assert provider is not None
             tried.add(provider.name)
+            self._reserve(provider, request.model)
 
             start = time.monotonic()
             it = provider.stream(request)
@@ -326,6 +351,9 @@ class Orchestrator:
                 if not exc.retryable:
                     raise
                 continue
+            except BaseException:  # includes CancelledError and GeneratorExit
+                self._release(provider, request.model)
+                raise
 
             # First byte received: commit. Record TTFT now; remaining errors
             # surface as mid-stream errors to the caller.
