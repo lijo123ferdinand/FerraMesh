@@ -36,14 +36,25 @@ Streaming caveat:
   response would poison the cache. The orchestrator's stream path accumulates
   chunks; on the terminal chunk it stores, on error it doesn't.
 
-Cache key (the string we embed / hash):
-  We serialize the message list deterministically: role + content per turn,
-  joined with newlines. Two requests with identical messages produce
-  identical hash AND identical embedding.
+Keys:
+  - L1 hashes a canonical JSON of the whole request minus `stream` and `user`,
+    so it only serves an answer to the identical question asked the identical
+    way.
+  - L2 embeds "model + role: content" text for similarity, and additionally
+    requires an exact match on a fingerprint of everything that isn't a
+    message. Adding parameters to the embedded text would not work: two texts
+    that differ only in max_tokens=5 vs 500 still clear the threshold.
+  Both are built by EXCLUDING fields, so a parameter added to ChatRequest later
+  is part of the key without anyone having to remember this file.
+
+Never cached: requests that offer tools or carry tool turns, and responses that
+did not finish with "stop".
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 import uuid
 from dataclasses import dataclass
 
@@ -54,6 +65,9 @@ from gateway.observability.logging import get_logger
 from gateway.providers.models import ChatRequest, ChatResponse, TokenUsage
 
 log = get_logger("gateway.cache.semantic")
+
+# These change delivery and attribution, not the completion.
+_NOT_OUTPUT_AFFECTING = {"stream", "user"}
 
 
 @dataclass(frozen=True)
@@ -104,14 +118,41 @@ class SemanticCache:
         body = "\n".join(f"{m.role}: {m.content}" for m in request.messages)
         return f"{head}\n{body}"
 
+    @staticmethod
+    def _cacheable(request: ChatRequest) -> bool:
+        return not request.tools and not any(
+            m.role == "tool" or m.tool_calls for m in request.messages
+        )
+
+    @staticmethod
+    def _canonical(request: ChatRequest, exclude: set[str]) -> str:
+        data = request.model_dump(mode="json", exclude=exclude, exclude_none=True)
+        if not data.get("stop"):
+            data.pop("stop", None)  # [] and unset mean the same thing
+        # No sort_keys: field order is fixed by the model, and the order inside
+        # a JSON schema can change what a provider emits.
+        return json.dumps(data, separators=(",", ":"), ensure_ascii=False)
+
+    def _exact_text(self, request: ChatRequest) -> str:
+        # JSON rather than the embedding text, where one message containing
+        # "\nassistant: ..." is indistinguishable from two messages.
+        return self._canonical(request, _NOT_OUTPUT_AFFECTING)
+
+    def _fingerprint(self, request: ChatRequest) -> str:
+        params = self._canonical(request, _NOT_OUTPUT_AFFECTING | {"messages"})
+        return hashlib.sha256(params.encode()).hexdigest()
+
     # ---- public API --------------------------------------------------------
 
     async def lookup(self, request: ChatRequest) -> CacheLookup:
+        if not self._cacheable(request):
+            return CacheLookup(response=None, tier="miss")
         text = self._prompt_text(request)
+        exact_text = self._exact_text(request)
 
         # L1: exact-match. No embedding, no vector search. Pure Redis GET.
         if self._exact is not None:
-            payload = await self._exact.lookup(request.model, text)
+            payload = await self._exact.lookup(request.model, exact_text)
             if payload is not None:
                 log.info("cache.hit.exact", model=request.model)
                 return CacheLookup(
@@ -121,7 +162,7 @@ class SemanticCache:
 
         # L2: semantic. Embed + KNN. Only runs when L1 missed.
         vec = await self._embedder.embed(text)
-        matches = await self._index.search(vec, top_k=1)
+        matches = await self._index.search(vec, top_k=1, fingerprint=self._fingerprint(request))
         if not matches:
             return CacheLookup(response=None, tier="miss")
         top = matches[0]
@@ -160,7 +201,7 @@ class SemanticCache:
         if self._exact is not None:
             await self._exact.store(
                 request.model,
-                text,
+                exact_text,
                 {
                     "content": resp.content,
                     "model": resp.model,
@@ -170,6 +211,10 @@ class SemanticCache:
         return CacheLookup(response=resp, tier="semantic", similarity=top.similarity)
 
     async def store(self, request: ChatRequest, response: ChatResponse) -> None:
+        # Enforced here as well as by callers: a truncated or tool-calling
+        # response must never be replayed, whoever calls store().
+        if not self._cacheable(request) or response.finish_reason != "stop" or response.tool_calls:
+            return
         text = self._prompt_text(request)
 
         # Always write to L2 — even if L1 is enabled, near-duplicate prompts
@@ -183,6 +228,7 @@ class SemanticCache:
                 "prompt": text,
                 "response": response.content,
                 "model": response.model,
+                "fingerprint": self._fingerprint(request),
             },
             ttl_sec=self._ttl,
         )
@@ -193,7 +239,7 @@ class SemanticCache:
         if self._exact is not None:
             await self._exact.store(
                 request.model,
-                text,
+                self._exact_text(request),
                 {
                     "content": response.content,
                     "model": response.model,
