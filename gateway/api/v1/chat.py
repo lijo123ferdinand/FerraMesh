@@ -64,10 +64,10 @@ async def chat_completions(
     # Rate-limit check is called inline (not via Depends) because using a
     # FastAPI dependency that also takes the body model double-registers the
     # schema and 422s legitimate requests.
-    await enforce_rate_limit(request, req, api_key)
+    internal = req.to_internal()
+    await enforce_rate_limit(request, internal, api_key)
 
     orchestrator: Orchestrator = request.app.state.orchestrator
-    internal = req.to_internal()
 
     if internal.stream:
         return StreamingResponse(
@@ -118,6 +118,7 @@ async def _stream_sse(
                 finish_reason=chunk.finish_reason,
                 usage=chunk.usage,
                 include_role=first,
+                tool_calls=chunk.tool_calls,
             )
             first = False
             yield f"data: {payload.model_dump_json(exclude_none=True)}\n\n".encode()

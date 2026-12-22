@@ -119,6 +119,16 @@ class Orchestrator:
         else:
             breaker.release()
 
+    def _cache_for(self, request: ChatRequest) -> SemanticCache | None:
+        """The cache to use for this request, or None to bypass it.
+
+        Tool traffic always bypasses. "cancel order 1042" and "cancel order 1043"
+        are near-identical embeddings, so a semantic hit would replay the wrong
+        action; and even an exact repeat may need a new decision, because the
+        state behind the tools has changed.
+        """
+        return None if request.uses_tools else self._cache
+
     # ---- public API --------------------------------------------------------
 
     async def chat(self, request: ChatRequest) -> ChatResponse:
@@ -126,8 +136,10 @@ class Orchestrator:
         # provider, never spend tokens, never advance round-robin. That's the
         # whole point of the cache, and it's why lookup wraps the execution.
         start = time.monotonic()
-        if self._cache is not None:
-            result = await self._cache.lookup(request)
+        cache = self._cache_for(request)
+        cache_label = "miss" if cache is self._cache else "bypass"
+        if cache is not None:
+            result = await cache.lookup(request)
             if self._metrics is not None:
                 self._metrics.record_cache(hit=result.response is not None)
                 if result.response is not None:
@@ -152,7 +164,7 @@ class Orchestrator:
                 self._metrics.record_request(
                     provider=exc.provider or "unknown",
                     outcome="error",
-                    cache="miss",
+                    cache=cache_label,
                     latency_sec=time.monotonic() - start,
                 )
             raise
@@ -161,7 +173,7 @@ class Orchestrator:
             self._metrics.record_request(
                 provider=resp.provider_name or "unknown",
                 outcome="ok",
-                cache="miss",
+                cache=cache_label,
                 latency_sec=time.monotonic() - start,
             )
             self._metrics.record_tokens(
@@ -170,11 +182,13 @@ class Orchestrator:
                 output_tokens=resp.usage.completion_tokens,
             )
 
-        if self._cache is not None:
+        # Only complete answers are cached: one cut off by max_tokens would be
+        # replayed, truncated, to callers who asked for more.
+        if cache is not None and resp.finish_reason == "stop":
             # Store is fire-and-forget-ish: a failure to cache must NOT fail
             # the request the user already got a good answer for.
             try:
-                await self._cache.store(request, resp)
+                await cache.store(request, resp)
             except Exception as exc:
                 log.warning("cache.store_failed", error=str(exc))
         return resp
@@ -249,8 +263,10 @@ class Orchestrator:
         stream — caching a truncated answer would poison the cache.
         """
         start = time.monotonic()
-        if self._cache is not None:
-            result = await self._cache.lookup(request)
+        cache = self._cache_for(request)
+        cache_label = "miss" if cache is self._cache else "bypass"
+        if cache is not None:
+            result = await cache.lookup(request)
             if self._metrics is not None:
                 self._metrics.record_cache(hit=result.response is not None)
                 if result.response is not None:
@@ -279,15 +295,17 @@ class Orchestrator:
         accumulated: list[str] = []
         model_seen = request.model
         chunk_id_seen = ""
-        async for chunk in self._execute_stream(request):
+        finish_reason: str | None = None
+        async for chunk in self._execute_stream(request, cache_label):
             if chunk.delta_content:
                 accumulated.append(chunk.delta_content)
             model_seen = chunk.model or model_seen
             chunk_id_seen = chunk.id or chunk_id_seen
+            finish_reason = chunk.finish_reason or finish_reason
             yield chunk
 
-        # Stream completed without raising → safe to cache.
-        if self._cache is not None and accumulated:
+        # Stream completed without raising and wasn't cut short → safe to cache.
+        if cache is not None and accumulated and finish_reason == "stop":
             full = ChatResponse(
                 id=chunk_id_seen or "stream",
                 model=model_seen,
@@ -295,11 +313,13 @@ class Orchestrator:
                 finish_reason="stop",
             )
             try:
-                await self._cache.store(request, full)
+                await cache.store(request, full)
             except Exception as exc:
                 log.warning("cache.store_failed", error=str(exc))
 
-    async def _execute_stream(self, request: ChatRequest) -> AsyncIterator[ChatChunk]:
+    async def _execute_stream(
+        self, request: ChatRequest, cache_label: str = "miss"
+    ) -> AsyncIterator[ChatChunk]:
         """Streaming chat with pre-byte fallback.
 
         We try providers in order until ONE successfully yields its first chunk.
@@ -365,7 +385,7 @@ class Orchestrator:
                 self._metrics.record_request(
                     provider=provider.name,
                     outcome="ok",
-                    cache="miss",
+                    cache=cache_label,
                     latency_sec=ttft_ms / 1000.0,
                 )
             log.info(

@@ -16,28 +16,27 @@ from __future__ import annotations
 
 from fastapi import HTTPException, Request, status
 
-from gateway.api.v1.schemas import OpenAIChatRequest
 from gateway.middleware.auth import ResolvedApiKey
 from gateway.observability.logging import get_logger
+from gateway.providers.models import ChatRequest
 from gateway.rate_limit.token_bucket import TokenBucketRateLimiter
 
 log = get_logger("gateway.middleware.rate_limit")
 
 
-def _estimate_cost(req: OpenAIChatRequest) -> int:
+def _estimate_cost(req: ChatRequest) -> int:
     """Token-cost estimate for pre-deduction.
 
-    input ≈ chars/4 (OpenAI rule of thumb).
+    input ≈ chars/4 (OpenAI rule of thumb), tool schemas included.
     output ≈ max_tokens if set, else conservative default 512.
     """
-    input_chars = sum(len(m.content) for m in req.messages)
-    input_tokens = max(1, input_chars // 4)
+    input_tokens = max(1, req.prompt_chars() // 4)
     output_tokens = req.max_tokens or 512
     return input_tokens + output_tokens
 
 
 async def enforce_rate_limit(
-    request: Request, body: OpenAIChatRequest, api_key: ResolvedApiKey
+    request: Request, body: ChatRequest, api_key: ResolvedApiKey
 ) -> None:
     """Pre-deduct estimated cost; raise 429 if the bucket can't cover it.
 

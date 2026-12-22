@@ -1,6 +1,6 @@
 """Anthropic adapter.
 
-The Anthropic API differs from OpenAI's in two important ways that this
+The Anthropic API differs from OpenAI's in three important ways that this
 adapter normalizes:
 
   1. The system prompt is a top-level field (`system="..."`), NOT a message
@@ -9,26 +9,56 @@ adapter normalizes:
   2. The streaming event model is event-typed (`message_start`,
      `content_block_delta`, `message_delta`, etc.) rather than uniform
      delta chunks. We collapse it to ChatChunk.
+  3. Tool calls and tool results are content blocks inside assistant/user
+     turns, not a `tool_calls` field and a separate "tool" role.
 
 Off by default; flip enabled + set ANTHROPIC_API_KEY to use.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import uuid
 from collections.abc import AsyncIterator
 from typing import Any
 
 from gateway.providers.base import Provider
-from gateway.providers.errors import (
-    ProviderAuthError,
-    ProviderInvalidRequest,
-    ProviderRateLimited,
-    ProviderTimeout,
-    ProviderUnavailable,
+from gateway.providers.errors import ProviderInvalidRequest
+from gateway.providers.models import (
+    ChatChunk,
+    ChatRequest,
+    ChatResponse,
+    NamedToolChoice,
+    TokenUsage,
+    ToolCall,
+    ToolCallDelta,
 )
-from gateway.providers.models import ChatChunk, ChatRequest, ChatResponse, TokenUsage
+from gateway.providers.sdk_errors import translate_sdk_error
+
+# Agent loops branch on finish_reason ("tool_calls" = run the tools and call
+# again), so the names that have an OpenAI equivalent are translated.
+_FINISH_REASONS = {
+    "end_turn": "stop",
+    "stop_sequence": "stop",
+    "max_tokens": "length",
+    "tool_use": "tool_calls",
+    "refusal": "content_filter",
+}
+
+
+def _finish_reason(stop_reason: str | None) -> str:
+    # A reason we don't know is passed on as is. Calling it "stop" would claim a
+    # complete answer, and the cache would then store and replay it.
+    return _FINISH_REASONS.get(stop_reason, stop_reason) if stop_reason else "stop"
+
+
+def _usage(u: Any) -> TokenUsage:
+    return TokenUsage(
+        prompt_tokens=u.input_tokens,
+        completion_tokens=u.output_tokens,
+        total_tokens=u.input_tokens + u.output_tokens,
+    )
 
 
 class AnthropicProvider(Provider):
@@ -41,6 +71,7 @@ class AnthropicProvider(Provider):
         cost_per_1k_output_tokens: float = 0.0,
         api_key: str | None = None,
         timeout_sec: float = 30.0,
+        base_url: str | None = None,
     ):
         from anthropic import AsyncAnthropic
 
@@ -50,6 +81,7 @@ class AnthropicProvider(Provider):
         self._model = model
         self._client = AsyncAnthropic(
             api_key=api_key or os.environ.get("ANTHROPIC_API_KEY"),
+            base_url=base_url,
             timeout=timeout_sec,
             max_retries=0,
         )
@@ -68,36 +100,105 @@ class AnthropicProvider(Provider):
             cost_per_1k_output_tokens=cost_out,
             api_key=options.get("api_key"),
             timeout_sec=float(options.get("timeout_sec", 30.0)),
+            base_url=options.get("base_url"),
         )
 
     # ---- helpers -----------------------------------------------------------
 
-    @staticmethod
-    def _split_system(req: ChatRequest) -> tuple[str | None, list[dict[str, str]]]:
-        """Pull leading system messages out into a single system string."""
+    def _split_system(self, req: ChatRequest) -> tuple[str | None, list[dict[str, Any]]]:
+        """Pull system messages out, and turn the rest into Anthropic turns."""
         system_parts: list[str] = []
-        msgs: list[dict[str, str]] = []
+        msgs: list[dict[str, Any]] = []
         for m in req.messages:
             if m.role == "system":
                 system_parts.append(m.content)
+            elif m.role == "tool":
+                block = {
+                    "type": "tool_result",
+                    "tool_use_id": m.tool_call_id,
+                    "content": m.content,
+                }
+                # OpenAI sends one message per result. Anthropic wants the results of
+                # parallel calls together in the single user turn after the calls.
+                if msgs and msgs[-1]["role"] == "user" and isinstance(msgs[-1]["content"], list):
+                    msgs[-1]["content"].append(block)
+                else:
+                    msgs.append({"role": "user", "content": [block]})
+            elif m.tool_calls:
+                blocks: list[dict[str, Any]] = []
+                if m.content:  # empty text blocks are rejected
+                    blocks.append({"type": "text", "text": m.content})
+                blocks.extend(
+                    {
+                        "type": "tool_use",
+                        "id": c.id,
+                        "name": c.name,
+                        "input": self._parse_arguments(c),
+                    }
+                    for c in m.tool_calls
+                )
+                msgs.append({"role": "assistant", "content": blocks})
             else:
                 msgs.append({"role": m.role, "content": m.content})
         system = "\n\n".join(system_parts) if system_parts else None
         return system, msgs
 
-    def _build_args(self, req: ChatRequest, stream: bool) -> dict[str, Any]:
+    def _parse_arguments(self, call: ToolCall) -> dict[str, Any]:
+        """Anthropic takes tool input as an object; OpenAI's wire has a JSON string."""
+        try:
+            value = json.loads(call.arguments or "{}")
+        except json.JSONDecodeError as exc:
+            raise ProviderInvalidRequest(
+                f"tool call {call.id!r}: arguments are not valid JSON", provider=self.name
+            ) from exc
+        if not isinstance(value, dict):
+            raise ProviderInvalidRequest(
+                f"tool call {call.id!r}: arguments must be a JSON object", provider=self.name
+            )
+        return value
+
+    @staticmethod
+    def _tool_args(req: ChatRequest) -> dict[str, Any]:
+        if not req.tools:
+            return {}
+        tools: list[dict[str, Any]] = []
+        for t in req.tools:
+            tool: dict[str, Any] = {
+                "name": t.name,
+                # Required here, optional on OpenAI's wire (a no-argument tool).
+                "input_schema": t.parameters or {"type": "object", "properties": {}},
+            }
+            if t.description:
+                tool["description"] = t.description
+            if t.strict:
+                tool["strict"] = True
+            tools.append(tool)
+
+        choice: dict[str, Any] | None = None
+        if isinstance(req.tool_choice, NamedToolChoice):
+            choice = {"type": "tool", "name": req.tool_choice.name}
+        elif req.tool_choice is not None:
+            choice = {"type": {"required": "any"}.get(req.tool_choice, req.tool_choice)}
+        if req.parallel_tool_calls is False and req.tool_choice != "none":
+            choice = {**(choice or {"type": "auto"}), "disable_parallel_tool_use": True}
+        return {"tools": tools, **({"tool_choice": choice} if choice else {})}
+
+    def _build_args(self, req: ChatRequest) -> dict[str, Any]:
         system, messages = self._split_system(req)
         args: dict[str, Any] = {
             "model": self._model,
             "messages": messages,
-            "temperature": req.temperature,
             # Anthropic requires max_tokens. If the caller didn't set one,
             # pick a generous default that still bounds runaway responses.
             "max_tokens": req.max_tokens or 1024,
-            "stream": stream,
+            **self._tool_args(req),
         }
         if system:
             args["system"] = system
+        if req.temperature is not None:
+            # OpenAI's range is 0-2, Anthropic's is 0-1. Clamp, don't fail: otherwise
+            # a fallback from OpenAI would turn a valid request into a 400.
+            args["temperature"] = min(req.temperature, 1.0)
         if req.top_p is not None:
             args["top_p"] = req.top_p
         if req.stop:
@@ -105,66 +206,78 @@ class AnthropicProvider(Provider):
         return args
 
     def _translate_error(self, exc: Exception) -> Exception:
-        from anthropic import (
-            APIConnectionError,
-            APITimeoutError,
-            AuthenticationError,
-            BadRequestError,
-            InternalServerError,
-            PermissionDeniedError,
-            RateLimitError,
-        )
+        import anthropic
 
-        if isinstance(exc, APITimeoutError):
-            return ProviderTimeout(str(exc), provider=self.name)
-        if isinstance(exc, RateLimitError):
-            return ProviderRateLimited(str(exc), provider=self.name)
-        if isinstance(exc, (APIConnectionError, InternalServerError)):
-            return ProviderUnavailable(str(exc), provider=self.name)
-        if isinstance(exc, (AuthenticationError, PermissionDeniedError)):
-            return ProviderAuthError(str(exc), provider=self.name)
-        if isinstance(exc, BadRequestError):
-            return ProviderInvalidRequest(str(exc), provider=self.name)
-        return exc
+        return translate_sdk_error(exc, anthropic, self.name)
 
     # ---- Provider API ------------------------------------------------------
 
     async def chat(self, request: ChatRequest) -> ChatResponse:
+        args = self._build_args(request)
         try:
-            resp = await self._client.messages.create(**self._build_args(request, False))
+            resp = await self._client.messages.create(**args)
         except Exception as exc:
             raise self._translate_error(exc) from exc
 
-        # Anthropic returns content as a list of blocks; we concatenate text blocks.
-        content = "".join(block.text for block in resp.content if getattr(block, "type", "") == "text")
+        # Anthropic returns content as a list of typed blocks.
         return ChatResponse(
             id=resp.id,
             model=resp.model,
-            content=content,
-            finish_reason=resp.stop_reason or "stop",
-            usage=TokenUsage(
-                prompt_tokens=resp.usage.input_tokens,
-                completion_tokens=resp.usage.output_tokens,
-                total_tokens=resp.usage.input_tokens + resp.usage.output_tokens,
-            ),
+            content="".join(b.text for b in resp.content if b.type == "text"),
+            tool_calls=[
+                ToolCall(id=b.id, name=b.name, arguments=json.dumps(b.input))
+                for b in resp.content
+                if b.type == "tool_use"
+            ]
+            or None,
+            finish_reason=_finish_reason(resp.stop_reason),
+            usage=_usage(resp.usage),
             provider_name=self.name,
         )
 
     async def stream(self, request: ChatRequest) -> AsyncIterator[ChatChunk]:
-        try:
-            ctx = self._client.messages.stream(**{
-                k: v for k, v in self._build_args(request, True).items() if k != "stream"
-            })
-        except Exception as exc:
-            raise self._translate_error(exc) from exc
-
-        # The SDK's stream() helper yields normalized events; we map text deltas
-        # to ChatChunks and finalize with usage from the accumulated message.
         chunk_id = f"chatcmpl-anthropic-{uuid.uuid4().hex[:12]}"
+        args = self._build_args(request)
+
+        def chunk(**kw: Any) -> ChatChunk:
+            return ChatChunk(id=chunk_id, model=self._model, **kw)
+
+        # Content blocks are numbered across text AND tools; OpenAI numbers tool
+        # calls on their own from 0, so we keep our own counter.
+        tool_index = -1
+        open_tool_without_args = False
         try:
-            async with ctx as stream:
-                async for text in stream.text_stream:
-                    yield ChatChunk(id=chunk_id, model=self._model, delta_content=text)
+            async with self._client.messages.stream(**args) as stream:
+                async for ev in stream:
+                    if ev.type == "content_block_start" and ev.content_block.type == "tool_use":
+                        tool_index += 1
+                        open_tool_without_args = True
+                        yield chunk(
+                            tool_calls=[
+                                ToolCallDelta(
+                                    index=tool_index,
+                                    id=ev.content_block.id,
+                                    name=ev.content_block.name,
+                                )
+                            ]
+                        )
+                    elif ev.type == "content_block_delta":
+                        if ev.delta.type == "text_delta":
+                            yield chunk(delta_content=ev.delta.text)
+                        elif ev.delta.type == "input_json_delta" and ev.delta.partial_json:
+                            open_tool_without_args = False
+                            yield chunk(
+                                tool_calls=[
+                                    ToolCallDelta(
+                                        index=tool_index, arguments=ev.delta.partial_json
+                                    )
+                                ]
+                            )
+                    elif ev.type == "content_block_stop" and open_tool_without_args:
+                        # A no-argument tool streams no JSON at all. OpenAI clients
+                        # json.loads() the joined string, so "" would crash them.
+                        open_tool_without_args = False
+                        yield chunk(tool_calls=[ToolCallDelta(index=tool_index, arguments="{}")])
                 final = await stream.get_final_message()
         except Exception as exc:
             raise self._translate_error(exc) from exc
@@ -172,12 +285,8 @@ class AnthropicProvider(Provider):
         yield ChatChunk(
             id=chunk_id,
             model=final.model,
-            finish_reason=final.stop_reason or "stop",
-            usage=TokenUsage(
-                prompt_tokens=final.usage.input_tokens,
-                completion_tokens=final.usage.output_tokens,
-                total_tokens=final.usage.input_tokens + final.usage.output_tokens,
-            ),
+            finish_reason=_finish_reason(final.stop_reason),
+            usage=_usage(final.usage),
         )
 
     async def aclose(self) -> None:

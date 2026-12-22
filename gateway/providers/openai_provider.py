@@ -18,14 +18,17 @@ from collections.abc import AsyncIterator
 from typing import Any
 
 from gateway.providers.base import Provider
-from gateway.providers.errors import (
-    ProviderAuthError,
-    ProviderInvalidRequest,
-    ProviderRateLimited,
-    ProviderTimeout,
-    ProviderUnavailable,
+from gateway.providers.models import (
+    ChatChunk,
+    ChatMessage,
+    ChatRequest,
+    ChatResponse,
+    NamedToolChoice,
+    TokenUsage,
+    ToolCall,
+    ToolCallDelta,
 )
-from gateway.providers.models import ChatChunk, ChatRequest, ChatResponse, TokenUsage
+from gateway.providers.sdk_errors import translate_sdk_error
 
 
 class OpenAIProvider(Provider):
@@ -78,10 +81,11 @@ class OpenAIProvider(Provider):
     def _build_args(self, req: ChatRequest, stream: bool) -> dict[str, Any]:
         args: dict[str, Any] = {
             "model": self._model,
-            "messages": [{"role": m.role, "content": m.content} for m in req.messages],
-            "temperature": req.temperature,
+            "messages": [self._message(m) for m in req.messages],
             "stream": stream,
         }
+        if req.temperature is not None:
+            args["temperature"] = req.temperature
         if req.max_tokens is not None:
             args["max_tokens"] = req.max_tokens
         if req.top_p is not None:
@@ -90,34 +94,47 @@ class OpenAIProvider(Provider):
             args["stop"] = req.stop
         if req.user:
             args["user"] = req.user
+        if req.tools:
+            args["tools"] = [
+                {"type": "function", "function": t.model_dump(exclude_none=True)}
+                for t in req.tools
+            ]
+            if isinstance(req.tool_choice, NamedToolChoice):
+                args["tool_choice"] = {
+                    "type": "function",
+                    "function": {"name": req.tool_choice.name},
+                }
+            elif req.tool_choice is not None:
+                args["tool_choice"] = req.tool_choice
+            if req.parallel_tool_calls is not None:
+                args["parallel_tool_calls"] = req.parallel_tool_calls
         if stream:
             # stream_options.include_usage gives us token counts in the final
             # chunk — without it, streaming usage data is lost.
             args["stream_options"] = {"include_usage": True}
         return args
 
-    def _translate_error(self, exc: Exception) -> Exception:
-        from openai import (
-            APIConnectionError,
-            APITimeoutError,
-            AuthenticationError,
-            BadRequestError,
-            InternalServerError,
-            PermissionDeniedError,
-            RateLimitError,
-        )
+    @staticmethod
+    def _message(m: ChatMessage) -> dict[str, Any]:
+        if m.role == "tool":
+            return {"role": "tool", "tool_call_id": m.tool_call_id, "content": m.content}
+        out: dict[str, Any] = {"role": m.role, "content": m.content}
+        if m.tool_calls:
+            out["content"] = m.content or None
+            out["tool_calls"] = [
+                {
+                    "id": c.id,
+                    "type": "function",
+                    "function": {"name": c.name, "arguments": c.arguments},
+                }
+                for c in m.tool_calls
+            ]
+        return out
 
-        if isinstance(exc, APITimeoutError):
-            return ProviderTimeout(str(exc), provider=self.name)
-        if isinstance(exc, RateLimitError):
-            return ProviderRateLimited(str(exc), provider=self.name)
-        if isinstance(exc, (APIConnectionError, InternalServerError)):
-            return ProviderUnavailable(str(exc), provider=self.name)
-        if isinstance(exc, (AuthenticationError, PermissionDeniedError)):
-            return ProviderAuthError(str(exc), provider=self.name)
-        if isinstance(exc, BadRequestError):
-            return ProviderInvalidRequest(str(exc), provider=self.name)
-        return exc
+    def _translate_error(self, exc: Exception) -> Exception:
+        import openai
+
+        return translate_sdk_error(exc, openai, self.name)
 
     # ---- Provider API ------------------------------------------------------
 
@@ -133,6 +150,12 @@ class OpenAIProvider(Provider):
             id=resp.id,
             model=resp.model,
             content=choice.message.content or "",
+            tool_calls=[
+                ToolCall(id=c.id, name=c.function.name, arguments=c.function.arguments)
+                for c in choice.message.tool_calls or ()
+                if c.type == "function"
+            ]
+            or None,
             finish_reason=choice.finish_reason or "stop",
             usage=TokenUsage(
                 prompt_tokens=getattr(usage, "prompt_tokens", 0) or 0,
@@ -143,35 +166,51 @@ class OpenAIProvider(Provider):
         )
 
     async def stream(self, request: ChatRequest) -> AsyncIterator[ChatChunk]:
+        # The try covers the whole read, not just create(): connections also drop
+        # mid-stream, and an untranslated error there would kill the SSE response
+        # without the error frame the HTTP layer writes for ProviderErrors.
         try:
-            stream = await self._client.chat.completions.create(
+            # `async with` closes the upstream call if our client goes away, so we
+            # stop paying for tokens nobody will read.
+            async with await self._client.chat.completions.create(
                 **self._build_args(request, True)
-            )
-        except Exception as exc:
-            raise self._translate_error(exc) from exc
-
-        async for chunk in stream:
-            # The final chunk has empty choices but carries `usage`.
-            if not chunk.choices:
-                if chunk.usage:
-                    yield ChatChunk(
-                        id=chunk.id,
-                        model=chunk.model,
-                        finish_reason="stop",
-                        usage=TokenUsage(
+            ) as stream:
+                async for chunk in stream:
+                    usage = (
+                        TokenUsage(
                             prompt_tokens=chunk.usage.prompt_tokens or 0,
                             completion_tokens=chunk.usage.completion_tokens or 0,
                             total_tokens=chunk.usage.total_tokens or 0,
-                        ),
+                        )
+                        if chunk.usage
+                        else None
                     )
-                continue
-            choice = chunk.choices[0]
-            yield ChatChunk(
-                id=chunk.id,
-                model=chunk.model,
-                delta_content=choice.delta.content or "",
-                finish_reason=choice.finish_reason,
-            )
+                    if not chunk.choices:
+                        # Usage-only trailer. The real finish_reason came in the chunk
+                        # before; repeating one here would overwrite "tool_calls".
+                        if usage:
+                            yield ChatChunk(id=chunk.id, model=chunk.model, usage=usage)
+                        continue
+                    choice = chunk.choices[0]
+                    yield ChatChunk(
+                        id=chunk.id,
+                        model=chunk.model,
+                        delta_content=choice.delta.content or "",
+                        tool_calls=[
+                            ToolCallDelta(
+                                index=c.index,
+                                id=c.id,
+                                name=c.function.name if c.function else None,
+                                arguments=(c.function.arguments if c.function else None) or "",
+                            )
+                            for c in choice.delta.tool_calls or ()
+                        ]
+                        or None,
+                        finish_reason=choice.finish_reason,
+                        usage=usage,
+                    )
+        except Exception as exc:
+            raise self._translate_error(exc) from exc
 
     async def aclose(self) -> None:
         await self._client.close()

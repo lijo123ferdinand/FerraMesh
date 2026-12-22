@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import random
 import uuid
 from collections.abc import AsyncIterator
@@ -25,11 +26,47 @@ from typing import Any
 
 from gateway.providers.base import Provider
 from gateway.providers.errors import ProviderUnavailable
-from gateway.providers.models import ChatChunk, ChatRequest, ChatResponse, TokenUsage
+from gateway.providers.models import (
+    ChatChunk,
+    ChatRequest,
+    ChatResponse,
+    NamedToolChoice,
+    TokenUsage,
+    Tool,
+    ToolCall,
+    ToolCallDelta,
+)
 
 # A small fixed vocabulary keeps "responses" looking plausible without
 # pulling in a real model.
 _VOCAB = ["the", "quick", "brown", "fox", "jumps", "over", "the", "lazy", "dog", "while", "a", "curious", "cat", "watches", "from", "the", "windowsill", "considering", "whether", "to", "investigate", "or", "remain", "comfortably", "asleep", "in", "the", "warm", "afternoon", "sun", "streaming", "through", "the", "kitchen", "window", "today", "and", "tomorrow", "and", "every", "day", "after", "that", "until", "something", "more", "interesting", "happens", "in", "this", "otherwise", "quiet", "suburban", "neighborhood", "where", "nothing", "much", "ever", "changes"]
+
+
+_EXAMPLE_VALUES: dict[str, Any] = {
+    "string": "example",
+    "integer": 1,
+    "number": 1.0,
+    "boolean": True,
+    "array": [],
+    "object": {},
+}
+
+
+def _example_arguments(tool: Tool) -> dict[str, Any]:
+    """Placeholder values for the tool's required top-level properties. Types are
+    right for simple schemas; nested schemas are not filled in."""
+    schema = tool.parameters or {}
+    props = schema.get("properties", {})
+    out: dict[str, Any] = {}
+    for name in schema.get("required", []):
+        spec = props.get(name, {})
+        kind = spec.get("type")
+        out[name] = (
+            spec["enum"][0]
+            if spec.get("enum")
+            else _EXAMPLE_VALUES.get(kind if isinstance(kind, str) else "string", "example")
+        )
+    return out
 
 
 class MockProvider(Provider):
@@ -102,14 +139,53 @@ class MockProvider(Provider):
     @staticmethod
     def _prompt_token_estimate(request: ChatRequest) -> int:
         # ~4 chars per token is the OpenAI rule-of-thumb. Good enough for mock.
-        chars = sum(len(m.content) for m in request.messages)
-        return max(1, chars // 4)
+        return max(1, request.prompt_chars() // 4)
+
+    @staticmethod
+    def _tool_call(request: ChatRequest) -> ToolCall | None:
+        """Decide whether to "call a tool", so agent loops run offline.
+
+        Call one when forced to, or when the last word is the user's; answer in
+        text once a tool result is in. That makes a two-step loop terminate.
+        """
+        if not request.tools or request.tool_choice == "none":
+            return None
+        tool = request.tools[0]
+        if isinstance(request.tool_choice, NamedToolChoice):
+            tool = next(t for t in request.tools if t.name == request.tool_choice.name)
+        elif request.tool_choice != "required" and request.messages[-1].role != "user":
+            return None
+        return ToolCall(
+            id=f"call_mock_{uuid.uuid4().hex[:12]}",
+            name=tool.name,
+            arguments=json.dumps(_example_arguments(tool)),
+        )
+
+    def _tool_usage(self, request: ChatRequest, call: ToolCall) -> TokenUsage:
+        prompt = self._prompt_token_estimate(request)
+        completion = max(1, (len(call.name) + len(call.arguments)) // 4)
+        return TokenUsage(
+            prompt_tokens=prompt,
+            completion_tokens=completion,
+            total_tokens=prompt + completion,
+        )
 
     # ---- Provider API ------------------------------------------------------
 
     async def chat(self, request: ChatRequest) -> ChatResponse:
         await asyncio.sleep(self._latency_seconds())
         self._maybe_fail()
+
+        if call := self._tool_call(request):
+            return ChatResponse(
+                id=f"chatcmpl-mock-{uuid.uuid4().hex[:12]}",
+                model=request.model,
+                content="",
+                tool_calls=[call],
+                finish_reason="tool_calls",
+                usage=self._tool_usage(request, call),
+                provider_name=self.name,
+            )
 
         n_tokens = min(self._tokens_per_response, request.max_tokens or self._tokens_per_response)
         words = self._generate_text(request, n_tokens)
@@ -138,11 +214,30 @@ class MockProvider(Provider):
         chunk_id = f"chatcmpl-mock-{uuid.uuid4().hex[:12]}"
         await asyncio.sleep(self._latency_seconds())
         self._maybe_fail()
+        itl = self._inter_token_latency_ms / 1000.0
+
+        if call := self._tool_call(request):
+            # Same shape as OpenAI: id + name first, then argument fragments.
+            deltas = [ToolCallDelta(index=0, id=call.id, name=call.name)]
+            deltas += [
+                ToolCallDelta(index=0, arguments=call.arguments[i : i + 8])
+                for i in range(0, len(call.arguments), 8)
+            ]
+            for d in deltas:
+                yield ChatChunk(id=chunk_id, model=request.model, tool_calls=[d])
+                if itl > 0:
+                    await asyncio.sleep(itl)
+            yield ChatChunk(
+                id=chunk_id,
+                model=request.model,
+                finish_reason="tool_calls",
+                usage=self._tool_usage(request, call),
+            )
+            return
 
         n_tokens = min(self._tokens_per_response, request.max_tokens or self._tokens_per_response)
         words = self._generate_text(request, n_tokens)
 
-        itl = self._inter_token_latency_ms / 1000.0
         for i, w in enumerate(words):
             # Prepend space for all but the first token to make a real sentence.
             piece = (" " if i > 0 else "") + w

@@ -42,7 +42,7 @@ class CostAwareStrategy(RoutingStrategy):
 
 
 def _estimate_input_tokens(request: ChatRequest) -> int:
-    chars = sum(len(m.content) for m in request.messages)
+    chars = request.prompt_chars()
     return max(1, chars // 4)
 
 

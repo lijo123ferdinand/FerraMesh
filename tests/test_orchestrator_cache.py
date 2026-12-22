@@ -10,11 +10,13 @@ from collections.abc import AsyncIterator
 
 import fakeredis.aioredis
 import numpy as np
+import pytest
 
 from gateway.cache.embeddings import DeterministicEmbedder, Embedder
 from gateway.cache.exact import ExactCache
 from gateway.cache.semantic import SemanticCache
 from gateway.cache.vector_index import InMemoryVectorIndex
+from gateway.observability.metrics import Metrics
 from gateway.orchestrator import Orchestrator
 from gateway.providers.base import Provider
 from gateway.providers.models import (
@@ -23,6 +25,7 @@ from gateway.providers.models import (
     ChatRequest,
     ChatResponse,
     TokenUsage,
+    Tool,
 )
 from gateway.routing.round_robin import RoundRobinStrategy
 
@@ -288,3 +291,53 @@ async def test_l1_does_not_collide_across_models():
     # Different model → different cache key → must MISS L1.
     await orch.chat(ChatRequest(messages=[ChatMessage(role="user", content="hi")], model="model-b"))
     assert provider.chat_calls == 2
+
+
+async def _ask(orch: Orchestrator, req: ChatRequest, stream: bool) -> None:
+    if stream:
+        async for _ in orch.stream(req):
+            pass
+    else:
+        await orch.chat(req)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_tool_requests_never_touch_the_cache(stream):
+    provider = CountingProvider()
+    metrics = Metrics()
+    orch = Orchestrator(
+        providers={"p": provider}, strategy=RoundRobinStrategy(), cache=_cache(), metrics=metrics
+    )
+    with_tools = _req("cancel order 1042").model_copy(update={"tools": [Tool(name="cancel")]})
+    tool_history = _req("cancel order 1042")
+    tool_history.messages.append(ChatMessage(role="tool", tool_call_id="c", content="done"))
+
+    # The same words without tools, cached first: a tool request must not get this.
+    await _ask(orch, _req("cancel order 1042"), stream)
+    for req in (with_tools, with_tools, tool_history, tool_history):
+        await _ask(orch, req, stream)
+    assert provider.chat_calls + provider.stream_calls == 5
+    served = {"provider": "p", "outcome": "ok"}
+    count = metrics.registry.get_sample_value
+    assert count("ferramesh_requests_total", {**served, "cache": "bypass"}) == 4
+    assert count("ferramesh_requests_total", {**served, "cache": "miss"}) == 1
+
+
+class TruncatingProvider(CountingProvider):
+    async def chat(self, request):
+        return (await super().chat(request)).model_copy(update={"finish_reason": "length"})
+
+    async def stream(self, request):
+        async for ch in super().stream(request):
+            yield ch.model_copy(update={"finish_reason": "length"}) if ch.finish_reason else ch
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_answers_cut_off_by_max_tokens_are_not_cached(stream):
+    provider = TruncatingProvider()
+    orch = Orchestrator(
+        providers={"p": provider}, strategy=RoundRobinStrategy(), cache=_cache()
+    )
+    await _ask(orch, _req("long question"), stream)
+    await _ask(orch, _req("long question"), stream)
+    assert provider.chat_calls + provider.stream_calls == 2
