@@ -6,7 +6,7 @@ For LLM streaming, the metrics users actually feel are:
   - ITL   (inter-token latency): how smoothly it streams after that.
 Total request time matters less for perceived responsiveness.
 
-k6's SSE support doesn't surface these cleanly, so this asyncio + httpx script
+k6's SSE support doesn't surface these cleanly, so this asyncio script
 owns the streaming numbers while k6 owns raw throughput.
 
 Usage:
@@ -27,9 +27,9 @@ import json
 import random
 import statistics
 import time
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
-
-import httpx
+from urllib.parse import urlsplit
 
 
 @dataclass
@@ -58,13 +58,49 @@ def _percentile(values: list[float], pct: float) -> float:
     return s[lo] + (s[hi] - s[lo]) * frac
 
 
+class _Connection:
+    """One keep-alive HTTP/1.1 connection, used by one worker at a time.
+
+    Hand-written because the HTTP client was the bottleneck. A shared httpx pool
+    delivered under 200 req/s at 50 workers with the gateway almost idle; the same
+    gateway served over 3,000 req/s to this class. It only does what the harness
+    needs: plain http://, chunked responses, no redirects.
+    """
+
+    def __init__(self, url: str, api_key: str) -> None:
+        u = urlsplit(url)
+        if u.scheme != "http":
+            raise SystemExit("this harness only speaks plain http://")
+        self._host, self._port = u.hostname, u.port or 80
+        self._head = (
+            f"POST {u.path.rstrip('/')}/v1/chat/completions HTTP/1.1\r\nHost: {u.netloc}\r\n"
+            f"Authorization: Bearer {api_key}\r\nContent-Type: application/json\r\n"
+        )
+        self._reader: asyncio.StreamReader | None = None
+        self._writer: asyncio.StreamWriter | None = None
+
+    async def post(self, payload: dict) -> AsyncIterator[bytes]:
+        """Yield the response body piece by piece. Raises OSError on any failure."""
+        if self._writer is None:
+            self._reader, self._writer = await asyncio.open_connection(self._host, self._port)
+        body = json.dumps(payload).encode()
+        self._writer.write(f"{self._head}Content-Length: {len(body)}\r\n\r\n".encode() + body)
+        status = await self._reader.readline()
+        headers = (await self._reader.readuntil(b"\r\n\r\n")).lower()
+        if b" 200 " not in status or b"transfer-encoding: chunked" not in headers:
+            raise OSError(f"unexpected response: {status!r}")
+        while size := int(await self._reader.readline(), 16):
+            yield (await self._reader.readexactly(size + 2))[:-2]
+        await self._reader.readline()  # blank line after the last chunk
+
+    def close(self) -> None:
+        if self._writer is not None:
+            self._writer.close()
+        self._reader = self._writer = None
+
+
 async def _one_request(
-    client: httpx.AsyncClient,
-    url: str,
-    api_key: str,
-    prompt: str,
-    model: str,
-    max_tokens: int,
+    conn: _Connection, prompt: str, model: str, max_tokens: int, timeout: float = 60.0
 ) -> Sample:
     payload = {
         "model": model,
@@ -72,65 +108,47 @@ async def _one_request(
         "max_tokens": max_tokens,
         "stream": True,
     }
-    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
     start = time.perf_counter()
     first_token_at: float | None = None
-    tokens = 0
-    cache_hit = False
+    body = bytearray()
     try:
-        async with client.stream(
-            "POST", f"{url}/v1/chat/completions", json=payload, headers=headers
-        ) as resp:
-            if resp.status_code != 200:
-                await resp.aread()
-                return Sample(0, 0, 0, False, ok=False)
-            async for line in resp.aiter_lines():
-                if not line.startswith("data: "):
-                    continue
-                data = line[len("data: ") :]
-                if data == "[DONE]":
-                    break
+        async with asyncio.timeout(timeout):
+            async for piece in conn.post(payload):
                 if first_token_at is None:
                     first_token_at = time.perf_counter()
-                try:
-                    obj = json.loads(data)
-                except json.JSONDecodeError:
-                    continue
-                # A cache hit comes back as one content chunk; we can't see the
-                # ferramesh_provider field in stream chunks, so we infer a hit
-                # from a near-zero TTFT below. Count tokens regardless.
-                for choice in obj.get("choices", []):
-                    if choice.get("delta", {}).get("content"):
-                        tokens += 1
-    except (httpx.HTTPError, asyncio.TimeoutError):
+                body += piece
+    except (OSError, EOFError, TimeoutError, ValueError):
+        conn.close()  # its state is unknown now; the next request opens a new one
         return Sample(0, 0, 0, False, ok=False)
-
     end = time.perf_counter()
-    ttft_ms = ((first_token_at or end) - start) * 1000
-    total_ms = (end - start) * 1000
-    # Heuristic: a cache hit returns essentially instantly (no provider 50ms).
-    cache_hit = ttft_ms < 20.0
-    return Sample(ttft_ms, total_ms, tokens, cache_hit, ok=True)
+
+    events = [json.loads(x[6:]) for x in body.split(b"\n\n") if x.startswith(b"data: {")]
+    # A failure mid-stream arrives as an error frame under HTTP 200.
+    if first_token_at is None or any("error" in e for e in events):
+        return Sample(0, 0, 0, False, ok=False)
+    tokens = sum(1 for e in events for c in e["choices"] if c["delta"].get("content"))
+    return Sample(
+        ttft_ms=(first_token_at - start) * 1000,
+        total_ms=(end - start) * 1000,
+        tokens=tokens,
+        # A hit replays the whole answer as one content chunk; a miss streams many.
+        cache_hit=tokens == 1 and max_tokens > 1,
+        ok=True,
+    )
 
 
 async def _worker(
-    name: int,
-    client: httpx.AsyncClient,
-    args: argparse.Namespace,
-    prompts: list[str],
-    deadline: float,
-    results: Results,
+    name: int, args: argparse.Namespace, prompts: list[str], deadline: float, results: Results
 ) -> None:
     rng = random.Random(name)
+    conn = _Connection(args.url, args.api_key)
     while time.perf_counter() < deadline:
-        prompt = rng.choice(prompts)
-        sample = await _one_request(
-            client, args.url, args.api_key, prompt, args.model, args.max_tokens
-        )
+        sample = await _one_request(conn, rng.choice(prompts), args.model, args.max_tokens)
         if sample.ok:
             results.samples.append(sample)
         else:
             results.errors += 1
+    conn.close()
 
 
 async def run(args: argparse.Namespace) -> None:
@@ -138,22 +156,13 @@ async def run(args: argparse.Namespace) -> None:
         f"Explain concept number {i} as if to a new graduate engineer."
         for i in range(args.prompt_pool)
     ]
-    limits = httpx.Limits(
-        max_connections=args.concurrency + 10,
-        max_keepalive_connections=args.concurrency + 10,
-    )
     results = Results()
-    deadline = time.perf_counter() + args.duration
-    async with httpx.AsyncClient(timeout=httpx.Timeout(60.0), limits=limits) as client:
-        workers = [
-            _worker(i, client, args, prompts, deadline, results)
-            for i in range(args.concurrency)
-        ]
-        wall_start = time.perf_counter()
-        await asyncio.gather(*workers)
-        wall = time.perf_counter() - wall_start
-
-    _report(args, results, wall)
+    wall_start = time.perf_counter()
+    deadline = wall_start + args.duration
+    await asyncio.gather(
+        *(_worker(i, args, prompts, deadline, results) for i in range(args.concurrency))
+    )
+    _report(args, results, time.perf_counter() - wall_start)
 
 
 def _report(args: argparse.Namespace, results: Results, wall_sec: float) -> None:
