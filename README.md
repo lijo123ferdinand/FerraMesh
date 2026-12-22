@@ -1,5 +1,7 @@
 # FerraMesh — LLM Inference Gateway
 
+[![CI](https://github.com/lijo123ferdinand/FerraMesh/actions/workflows/ci.yml/badge.svg)](https://github.com/lijo123ferdinand/FerraMesh/actions/workflows/ci.yml)
+
 A production-grade gateway that sits in front of multiple LLM providers and adds
 the cross-cutting concerns every serious LLM deployment needs: routing,
 resilience, a distributed rate limiter, a semantic response cache, end-to-end
@@ -18,6 +20,7 @@ streaming, and full observability — behind a drop-in **OpenAI-compatible API**
 ```
 
 - **OpenAI-compatible** `/v1/chat/completions` — point any OpenAI client at it by changing `base_url`.
+- **Tool calling** — one OpenAI-style request works against OpenAI and Anthropic, streamed or not, including parallel calls.
 - **Pluggable routing**: `round_robin`, `least_latency` (EWMA), `cost_aware` — swap via config.
 - **End-to-end SSE streaming** — never buffered server-side.
 - **Distributed token-budget rate limiting** — Redis Lua token-bucket, correct across N instances.
@@ -52,7 +55,7 @@ Enable real providers (off by default): set `OPENAI_API_KEY` / `ANTHROPIC_API_KE
 and flip `enabled: true` for that provider in `config/config.example.yaml`.
 
 Local dev without Docker: `make install && make dev` (needs Redis on :6379).
-`make test` runs the 80-test suite; `make lint` runs ruff.
+`make test` runs the test suite; `make lint` runs ruff.
 
 ---
 
@@ -153,6 +156,9 @@ gateway/
 | **OpenAI-compatible wire API** | Any OpenAI SDK works by changing `base_url`. Zero client migration. | Locked to OpenAI's request/response shape; Anthropic responses are normalized into it. |
 | **Separate wire types from internal types** | `api/v1/schemas.py` (OpenAI shape) ↔ `providers/models.py` (canonical). When a provider's API drifts, only its adapter changes. | One extra translation layer. |
 | **Orchestrator owns the lifecycle** | Cache → breaker filter → route → retry → fallback → store lives in one class. The HTTP layer stays thin; resilience logic is testable without FastAPI. | A single ~360-line file — but cohesive, not a god-file. |
+| **Tool requests bypass the cache** | "Cancel order 1042" and "cancel order 1043" have near-identical embeddings, so a semantic hit would replay the wrong action. Even an exact repeat may need a new decision, because the data behind the tools has changed. | Agent traffic gets no cache savings. Shows up as `cache="bypass"` in the metrics. |
+| **Tool arguments stay a raw JSON string** | Models can emit invalid JSON, and only the client that owns the tool can decide what to do about it. | The Anthropic adapter must parse them (its wire format takes an object) and returns a 400 if it can't. |
+| **Unsupported fields that change meaning get a 422** | `response_format`, `n > 1` and `functions` are refused, because ignoring them returns an answer that looks right and isn't. Harmless unknown fields are ignored. | Some clients must drop a parameter before switching to the gateway. |
 | **Rate limit = Redis Lua token-bucket** | Atomic read-refill-check-write across N pods. A naive in-memory counter gives each pod its own count → an N-pod deploy honors N× the limit. | Adds a Redis round-trip per request; pre-deducts an *estimate* (no post-call reconciliation — see scale section). |
 | **Bucket denominated in tokens, not requests** | LLM cost scales with tokens; a 4000-token call shouldn't bill like a 1-token one. | Need a pre-call token estimate (chars/4 + max_tokens). |
 | **Two-tier cache: L1 exact + L2 semantic** | L1 is a SHA-256-keyed Redis GET that skips the embedder on identical prompts (the common case — FAQ replay, agent loops, retry storms). L2 catches paraphrases. On an L2 hit we promote the response into L1 under the new prompt's exact key, so the next identical request bypasses embedding too. **Lifted measured throughput from ~260 to ~830 req/s.** | Two tiers to reason about; L1 stores duplicate metadata. The "promote on L2 hit" decision permanently associates a prompt with its neighbor's response — same behavior as before, just cheaper. |
@@ -268,11 +274,15 @@ module boundaries here (provider/router/cache interfaces) would port directly.
 
 ## Tests
 
-80 tests, no network or real Redis required (fakeredis + in-memory vector index
+No network or real Redis required (fakeredis + in-memory vector index
 + deterministic embedder). Coverage spans every load-bearing path:
 
+- **Tool calling**: the real OpenAI SDK runs an agent loop through the gateway, streamed and not.
+- **Provider adapters**: the real OpenAI and Anthropic SDKs against a fake network: request
+  translation, SSE decoding, parallel calls, error mapping, connections dropped mid-stream.
+  **Not yet verified against the live APIs.**
 - **Routing**: round-robin distribution, EWMA convergence, failure penalty, cost ordering.
-- **Resilience**: retry math/jitter/caps, breaker state machine + half-open probes, fallback, 4xx short-circuit.
+- **Resilience**: retry math/jitter/caps, breaker state machine + half-open probes (including slot leaks), fallback, 4xx short-circuit.
 - **Rate limit**: bucket semantics, refill, per-key isolation, **atomicity under 200 concurrent consumers**.
 - **Cache**: hit/miss, threshold boundary (0.93 sim: miss@0.95, hit@0.90), TTL eviction, provider-skip-on-hit.
 - **Observability**: exact counter movements, breaker gauge mapping, `/metrics` render.

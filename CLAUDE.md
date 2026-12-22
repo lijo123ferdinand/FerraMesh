@@ -29,7 +29,7 @@ gateway/
   observability/     # metrics (per-app CollectorRegistry) + logging (structlog)
 config/              # example + bench YAML, prometheus.yml
 load_test/           # k6_chat.js, sse_harness.py, run_sweep.sh
-tests/               # 80 tests; conftest builds settings from a small helper
+tests/               # conftest builds settings from a small helper
 ```
 
 ## Commands
@@ -59,6 +59,13 @@ Use the Makefile — `make help` lists everything. Common:
   `counts_against_breaker` flags. Adapters translate vendor errors into these;
   the retry loop and breaker read the flags. Don't try/except on vendor exception
   types in the orchestrator.
+- **Adapters map SDK exceptions by HTTP status** in `providers/sdk_errors.py`, shared by both.
+  Keep the whole stream read inside the `try`: errors mid-stream must become `ProviderError`s.
+- **Breaker: `can_allow()` to list, `allow()` to send.** `allow()` reserves a half-open probe
+  slot and must be followed by on_success, on_failure or release. Calling it on providers that
+  aren't picked locks them out for good (`tests/test_breaker_probe_leak.py`).
+- **Requests with tools bypass both cache tiers** (`ChatRequest.uses_tools`), and only answers
+  with finish_reason "stop" are cached.
 - **Generic retry helper.** `retry_async[T]` accepts an injectable `sleep`
   callable so tests don't wait on real time.
 - **Routing strategies own no shared state across instances** (round-robin
