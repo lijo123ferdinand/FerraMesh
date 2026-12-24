@@ -39,6 +39,14 @@ log = get_logger("gateway.rate_limit")
 _DEFAULT_IDLE_TTL_SEC = 3600
 
 
+class RateLimiterUnavailable(Exception):
+    """Redis did not answer, so the limit cannot be checked.
+
+    Callers refuse the request (503). Letting it through would remove every
+    tenant's limit at once, exactly when the system is already unhealthy.
+    """
+
+
 @dataclass(frozen=True)
 class ConsumeResult:
     allowed: bool
@@ -87,10 +95,14 @@ class TokenBucketRateLimiter:
         now_ms = int(time.time() * 1000)
         cap = capacity if capacity is not None else self._default_capacity
         refill = refill_per_sec if refill_per_sec is not None else self._default_refill_per_sec
-        result = await self._script(
-            keys=[self._key(api_key)],
-            args=[cap, refill, cost, now_ms, self._idle_ttl_sec],
-        )
+        try:
+            result = await self._script(
+                keys=[self._key(api_key)],
+                args=[cap, refill, cost, now_ms, self._idle_ttl_sec],
+            )
+        except RedisError as exc:
+            log.error("rate_limit.unavailable", error=str(exc))
+            raise RateLimiterUnavailable from exc
         # Redis returns Lua tables as Python lists; numerics come back as bytes
         # or ints depending on driver/version. Coerce defensively.
         allowed = int(result[0]) == 1

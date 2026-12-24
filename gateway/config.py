@@ -40,6 +40,9 @@ class ServerConfig(BaseModel):
 class RedisConfig(BaseModel):
     url: str = "redis://localhost:6379/0"
     pool_max_connections: int = 64
+    # Without a timeout, a Redis that accepts connections but never answers
+    # hangs every request. Must exceed the slowest healthy vector search.
+    socket_timeout_sec: float = Field(2.0, gt=0)
 
 
 class RateLimitConfig(BaseModel):

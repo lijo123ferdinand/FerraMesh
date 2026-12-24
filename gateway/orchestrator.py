@@ -39,7 +39,7 @@ import time
 from collections.abc import AsyncIterator
 from contextlib import aclosing, nullcontext
 
-from gateway.cache.semantic import SemanticCache
+from gateway.cache.semantic import CacheLookup, SemanticCache
 from gateway.observability.logging import get_logger
 from gateway.observability.metrics import Metrics
 from gateway.observability.tracing import RequestTrace, Tracing
@@ -174,7 +174,13 @@ class Orchestrator:
         start: float,
     ) -> ChatResponse | None:
         with trace.cache_lookup() as span:
-            result = await cache.lookup(request)
+            try:
+                result = await cache.lookup(request)
+            except Exception as exc:
+                # The cache is an optimisation: losing it costs latency and
+                # provider spend, never the request.
+                log.warning("cache.lookup_failed", error=str(exc))
+                result = CacheLookup(response=None, tier="miss")
             span.result(result.response is not None, result.tier)
         if self._metrics is not None:
             self._metrics.record_cache(hit=result.response is not None)

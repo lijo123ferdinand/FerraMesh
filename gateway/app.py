@@ -17,7 +17,8 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 import redis.asyncio as redis_asyncio
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
 
 from gateway.api.v1 import chat, health
 from gateway.api.v1 import mcp as mcp_route
@@ -37,7 +38,7 @@ from gateway.observability.metrics import Metrics
 from gateway.observability.tracing import Tracing
 from gateway.orchestrator import Orchestrator
 from gateway.providers.registry import build_providers
-from gateway.rate_limit.token_bucket import TokenBucketRateLimiter
+from gateway.rate_limit.token_bucket import RateLimiterUnavailable, TokenBucketRateLimiter
 from gateway.resilience.circuit_breaker import BreakerPolicy, BreakerRegistry
 from gateway.resilience.retry import RetryPolicy
 from gateway.routing.complexity import RoutingDecision
@@ -56,6 +57,8 @@ def _build_redis_client(settings: Settings) -> redis_asyncio.Redis:
         max_connections=settings.redis.pool_max_connections,
         decode_responses=False,  # we handle bytes ourselves (vector payloads)
         health_check_interval=30,
+        socket_timeout=settings.redis.socket_timeout_sec,
+        socket_connect_timeout=settings.redis.socket_timeout_sec,
     )
 
 
@@ -254,6 +257,13 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         log.info("shutdown")
 
 
+async def _rate_limiter_unavailable(_request: Request, _exc: Exception) -> JSONResponse:
+    # One handler because chat and MCP both draw on the bucket.
+    return JSONResponse(
+        {"detail": "rate limiter unavailable"}, status_code=503, headers={"Retry-After": "1"}
+    )
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     """Application factory.
 
@@ -270,6 +280,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         lifespan=lifespan,
     )
     app.state.settings = settings
+    app.add_exception_handler(RateLimiterUnavailable, _rate_limiter_unavailable)
 
     # Request-context middleware is pure-ASGI so it does NOT buffer streaming
     # responses (Starlette's BaseHTTPMiddleware would, which is fatal for SSE).

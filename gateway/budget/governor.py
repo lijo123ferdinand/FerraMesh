@@ -235,8 +235,8 @@ class BudgetGovernor:
         return int(window.end.timestamp()) + self._retention
 
     async def _bounded(self, awaitable: Any) -> Any:
-        # The shared Redis client has no socket timeout; a hung Redis must not
-        # hang every request behind the budget check.
+        # Tighter than the shared client's socket timeout, and it also bounds
+        # time spent waiting for a free pooled connection.
         return await asyncio.wait_for(awaitable, self._op_timeout)
 
     def _spawn(self, coro: Coroutine[Any, Any, Any]) -> asyncio.Task:
