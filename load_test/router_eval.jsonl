@@ -1,0 +1,71 @@
+{"id": "dev-01", "split": "dev", "tier": 1, "messages": [{"role": "user", "content": "What is the capital of Australia?"}]}
+{"id": "dev-02", "split": "dev", "tier": 1, "messages": [{"role": "user", "content": "Translate 'good morning' into French."}]}
+{"id": "dev-03", "split": "dev", "tier": 1, "messages": [{"role": "user", "content": "Give me a synonym for happy."}]}
+{"id": "dev-04", "split": "dev", "tier": 1, "messages": [{"role": "user", "content": "Say hello in a friendly way."}]}
+{"id": "dev-05", "split": "dev", "tier": 1, "messages": [{"role": "user", "content": "What year did the first moon landing happen?"}]}
+{"id": "dev-06", "split": "dev", "tier": 1, "messages": [{"role": "user", "content": "Fix the typo: 'I recieved your mesage.'"}]}
+{"id": "dev-07", "split": "dev", "tier": 1, "messages": [{"role": "user", "content": "Write a one-line birthday wish for a colleague."}]}
+{"id": "dev-08", "split": "dev", "tier": 1, "messages": [{"role": "user", "content": "Is a tomato a fruit or a vegetable?"}]}
+{"id": "dev-09", "split": "dev", "tier": 1, "messages": [{"role": "user", "content": "Convert 10 kilometres to miles."}]}
+{"id": "dev-10", "split": "dev", "tier": 1, "messages": [{"role": "user", "content": "What does HTTP stand for?"}]}
+{"id": "dev-11", "split": "dev", "tier": 1, "messages": [{"role": "user", "content": "Suggest a name for my cat."}]}
+{"id": "dev-12", "split": "dev", "tier": 1, "messages": [{"role": "user", "content": "Make this sentence more polite: send me the file."}]}
+{"id": "dev-13", "split": "dev", "tier": 1, "messages": [{"role": "user", "content": "Summarise this in one sentence: the meeting moved from Tuesday to Thursday because the room was booked."}]}
+{"id": "dev-14", "split": "dev", "tier": 1, "messages": [{"role": "user", "content": "Proofread this and fix spelling only."}], "filler_chars": 2500}
+{"id": "dev-15", "split": "dev", "tier": 1, "messages": [{"role": "user", "content": "Hi there"}, {"role": "assistant", "content": "Hello! How can I help?"}, {"role": "user", "content": "Tell me a joke."}]}
+{"id": "dev-16", "split": "dev", "tier": 1, "messages": [{"role": "user", "content": "Classify the sentiment of 'the food was great' as positive or negative."}], "structured": true}
+{"id": "dev-17", "split": "dev", "tier": 2, "messages": [{"role": "user", "content": "Write a Python function that reverses a linked list.\n```python\nclass Node:\n    pass\n```"}]}
+{"id": "dev-18", "split": "dev", "tier": 2, "messages": [{"role": "user", "content": "Explain the trade-offs between REST and gRPC for a small internal service."}]}
+{"id": "dev-19", "split": "dev", "tier": 2, "messages": [{"role": "user", "content": "Plan a three day trip to Kyoto. First list the sights, then group them by area, and finally suggest where to eat each day."}]}
+{"id": "dev-20", "split": "dev", "tier": 2, "messages": [{"role": "user", "content": "What is the probability of rolling two sixes with two fair dice? Show the working."}]}
+{"id": "dev-21", "split": "dev", "tier": 2, "messages": [{"role": "user", "content": "Why does this fail?\n```js\nconst x = null;\nconsole.log(x.length);\n```"}]}
+{"id": "dev-22", "split": "dev", "tier": 2, "messages": [{"role": "user", "content": "Summarise the key points of this report."}], "filler_chars": 9000}
+{"id": "dev-23", "split": "dev", "tier": 2, "messages": [{"role": "user", "content": "Look up the weather in Oslo and tell me if I need a coat."}], "tools": [{"name": "get_weather", "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}}]}
+{"id": "dev-24", "split": "dev", "tier": 2, "messages": [{"role": "user", "content": "Draft an email to a client that must apologise for the delay, must not promise a date, and should be at most 120 words."}]}
+{"id": "dev-25", "split": "dev", "tier": 2, "messages": [{"role": "user", "content": "Compare these three phones for me:\n1. battery life\n2. camera quality\n3. price\n4. software updates"}]}
+{"id": "dev-26", "split": "dev", "tier": 2, "messages": [{"role": "user", "content": "Extract the invoice number, total and due date from this text."}], "filler_chars": 3000, "structured": true}
+{"id": "dev-27", "split": "dev", "tier": 2, "messages": [{"role": "user", "content": "I'm learning SQL."}, {"role": "assistant", "content": "Great."}, {"role": "user", "content": "What is a join?"}, {"role": "assistant", "content": "..."}, {"role": "user", "content": "How is a left join different, and when would I use it?"}]}
+{"id": "dev-28", "split": "dev", "tier": 2, "messages": [{"role": "user", "content": "How would you optimise a slow database query?"}]}
+{"id": "dev-29", "split": "dev", "tier": 2, "messages": [{"role": "user", "content": "Solve the equation x^2 - 5x + 6 = 0 and explain each step."}]}
+{"id": "dev-30", "split": "dev", "tier": 2, "messages": [{"role": "user", "content": "Write a SQL query that returns the top 5 customers by revenue per month, without using window functions."}]}
+{"id": "dev-31", "split": "dev", "tier": 3, "messages": [{"role": "user", "content": "Design a distributed rate limiter. It must be atomic across pods, ensure fairness, and analyse the failure modes when Redis is partitioned."}]}
+{"id": "dev-32", "split": "dev", "tier": 3, "messages": [{"role": "user", "content": "Debug this deadlock and explain the root cause.\n```python\nasync def a():\n    async with lock1:\n        async with lock2:\n            pass\n```"}]}
+{"id": "dev-33", "split": "dev", "tier": 3, "messages": [{"role": "user", "content": "Prove by induction that the sum of the first n odd numbers is n^2, then derive the asymptotic complexity of computing it naively."}]}
+{"id": "dev-34", "split": "dev", "tier": 3, "messages": [{"role": "user", "content": "Refactor this module to remove the race condition without changing the public API. You must keep it thread safe.\n```python\nclass Counter:\n    def inc(self):\n        self.n += 1\n```"}]}
+{"id": "dev-35", "split": "dev", "tier": 3, "messages": [{"role": "user", "content": "Here is our codebase dump. Find the memory leak and propose a migration plan, step by step."}], "filler_chars": 30000}
+{"id": "dev-36", "split": "dev", "tier": 3, "messages": [{"role": "user", "content": "Book the cheapest flight, then reserve a hotel near the venue, then add both to my calendar, and finally email me a summary. Ensure the total is at most 900 and never book a red-eye."}], "tools": [{"name": "search_flights", "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}}, {"name": "book_flight", "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}}, {"name": "search_hotels", "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}}, {"name": "book_hotel", "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}}, {"name": "calendar", "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}}, {"name": "email", "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}}]}
+{"id": "dev-37", "split": "dev", "tier": 3, "messages": [{"role": "user", "content": "Is every continuous function on a closed interval uniformly continuous? Prove it."}]}
+{"id": "dev-38", "split": "dev", "tier": 3, "messages": [{"role": "user", "content": "Implement an LRU cache in Go with O(1) operations, then analyse its concurrency behaviour and derive the lock contention trade-offs."}]}
+{"id": "dev-39", "split": "dev", "tier": 3, "messages": [{"role": "user", "content": "Why can't two generals reach agreement over a lossy link?"}]}
+{"id": "dev-40", "split": "dev", "tier": 3, "messages": [{"role": "user", "content": "Threat model our OAuth login flow: analyse each step and design mitigations."}], "filler_chars": 7000}
+{"id": "holdout-01", "split": "holdout", "tier": 1, "messages": [{"role": "user", "content": "How do you spell necessary?"}]}
+{"id": "holdout-02", "split": "holdout", "tier": 1, "messages": [{"role": "user", "content": "What's the opposite of ancient?"}]}
+{"id": "holdout-03", "split": "holdout", "tier": 1, "messages": [{"role": "user", "content": "Who wrote Romeo and Juliet?"}]}
+{"id": "holdout-04", "split": "holdout", "tier": 1, "messages": [{"role": "user", "content": "Give me three colours that go with navy."}]}
+{"id": "holdout-05", "split": "holdout", "tier": 1, "messages": [{"role": "user", "content": "What time zone is Tokyo in?"}]}
+{"id": "holdout-06", "split": "holdout", "tier": 1, "messages": [{"role": "user", "content": "Turn this into title case: the old man and the sea."}]}
+{"id": "holdout-07", "split": "holdout", "tier": 1, "messages": [{"role": "user", "content": "Recommend a good book about gardening."}]}
+{"id": "holdout-08", "split": "holdout", "tier": 1, "messages": [{"role": "user", "content": "What is 15% of 80?"}]}
+{"id": "holdout-09", "split": "holdout", "tier": 1, "messages": [{"role": "user", "content": "Say thank you in Japanese."}]}
+{"id": "holdout-10", "split": "holdout", "tier": 1, "messages": [{"role": "user", "content": "Is Python a compiled language?"}]}
+{"id": "holdout-11", "split": "holdout", "tier": 1, "messages": [{"role": "user", "content": "Reformat these names as 'Last, First': John Smith, Ada Lovelace."}]}
+{"id": "holdout-12", "split": "holdout", "tier": 1, "messages": [{"role": "user", "content": "Translate the following paragraph into Spanish."}], "filler_chars": 1800}
+{"id": "holdout-13", "split": "holdout", "tier": 1, "messages": [{"role": "user", "content": "What does the design of the Japanese flag represent?"}]}
+{"id": "holdout-14", "split": "holdout", "tier": 2, "messages": [{"role": "user", "content": "Write a bash one-liner that counts the lines in every .py file under src."}]}
+{"id": "holdout-15", "split": "holdout", "tier": 2, "messages": [{"role": "user", "content": "Explain how a hash map works and why lookups are usually constant time."}]}
+{"id": "holdout-16", "split": "holdout", "tier": 2, "messages": [{"role": "user", "content": "This test is flaky, what should I check?\n```python\ndef test_x():\n    assert time.time() % 2 < 1\n```"}]}
+{"id": "holdout-17", "split": "holdout", "tier": 2, "messages": [{"role": "user", "content": "Outline a study plan. I have six weeks, I must cover algebra and statistics, and I can study at most one hour a day."}]}
+{"id": "holdout-18", "split": "holdout", "tier": 2, "messages": [{"role": "user", "content": "What are the main arguments in this article?"}], "filler_chars": 12000}
+{"id": "holdout-19", "split": "holdout", "tier": 2, "messages": [{"role": "user", "content": "Find my last order and tell me its status."}], "tools": [{"name": "list_orders", "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}}, {"name": "get_order", "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}}]}
+{"id": "holdout-20", "split": "holdout", "tier": 2, "messages": [{"role": "user", "content": "A train travels 120 km in 1.5 hours. It then slows by 25%. How long for the next 90 km? Show your reasoning step by step."}]}
+{"id": "holdout-21", "split": "holdout", "tier": 2, "messages": [{"role": "user", "content": "Help me decide between renting and buying. What should I consider? What are the hidden costs? How long would I need to stay?"}]}
+{"id": "holdout-22", "split": "holdout", "tier": 2, "messages": [{"role": "user", "content": "Help me write a cover letter."}, {"role": "assistant", "content": "Sure, what role?"}, {"role": "user", "content": "Backend engineer."}, {"role": "assistant", "content": "Draft: ..."}, {"role": "user", "content": "Make it shorter and mention my Kafka work."}]}
+{"id": "holdout-23", "split": "holdout", "tier": 2, "messages": [{"role": "user", "content": "Write a regex that validates an ISO date and explain it."}]}
+{"id": "holdout-24", "split": "holdout", "tier": 3, "messages": [{"role": "user", "content": "Our payment service sometimes charges customers twice under load. Diagnose the likely causes and design an idempotency scheme that guarantees exactly one charge."}]}
+{"id": "holdout-25", "split": "holdout", "tier": 3, "messages": [{"role": "user", "content": "Show that there are infinitely many primes of the form 4k+3."}]}
+{"id": "holdout-26", "split": "holdout", "tier": 3, "messages": [{"role": "user", "content": "We need to move a 2 TB Postgres table to a new schema with no downtime. How?"}]}
+{"id": "holdout-27", "split": "holdout", "tier": 3, "messages": [{"role": "user", "content": "Implement a lock-free queue in C++ and argue why it is linearizable."}]}
+{"id": "holdout-28", "split": "holdout", "tier": 3, "messages": [{"role": "user", "content": "Review this service for security problems, rank them, and rewrite the worst function.\n```python\ndef login(u, p):\n    q = f\"SELECT * FROM users WHERE u='{u}' AND p='{p}'\"\n    return db.run(q)\n```"}], "filler_chars": 8000}
+{"id": "holdout-29", "split": "holdout", "tier": 3, "messages": [{"role": "user", "content": "Design an event sourcing architecture for a bank ledger, and analyse the consistency trade-offs."}, {"role": "assistant", "content": "..."}, {"role": "user", "content": "ok, now do that for the failure cases"}]}
+{"id": "holdout-30", "split": "holdout", "tier": 3, "messages": [{"role": "user", "content": "Triage the failing deploy: check the logs, find the root cause, roll back if needed, then write an incident report. Do not restart the database."}], "tools": [{"name": "logs", "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}}, {"name": "deploys", "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}}, {"name": "rollback", "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}}, {"name": "metrics", "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}}, {"name": "page", "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}}]}
+{"id": "holdout-31", "split": "holdout", "tier": 3, "messages": [{"role": "user", "content": "What is wrong with using wall-clock timestamps to order writes across datacentres, and what would you use instead?"}]}
