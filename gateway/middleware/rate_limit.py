@@ -8,14 +8,17 @@ Why pre-deduct (vs post-deduct):
   post-deducted, a burst of long calls could blow far past the limit before
   Redis caught up. Pre-deducting with `max_tokens` as the upper bound is
   conservative — over-charging the bucket — but it's the right default for
-  a multi-tenant gateway. Reconciling the over-charge after completion is a
-  documented production follow-up.
+  a multi-tenant gateway. With `rate_limit.refund_unused` the over-charge is
+  handed back once the real usage is known (RateReservation.settle).
 """
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 from fastapi import HTTPException, Request, status
 
+from gateway.config import Settings
 from gateway.middleware.auth import ResolvedApiKey
 from gateway.observability.logging import get_logger
 from gateway.providers.models import ChatRequest
@@ -35,9 +38,47 @@ def _estimate_cost(req: ChatRequest) -> int:
     return input_tokens + output_tokens
 
 
+def bucket_for(settings: Settings, tokens_per_min: int | None) -> tuple[int, int]:
+    """(capacity, refill per second); a per-key override beats the global default."""
+    if tokens_per_min is not None:
+        return tokens_per_min, max(1, tokens_per_min // 60)
+    return (
+        settings.rate_limit.default_capacity_tokens,
+        settings.rate_limit.default_refill_tokens_per_sec,
+    )
+
+
+@dataclass
+class RateReservation:
+    """What one request pre-deducted, so the unused part can be returned."""
+
+    limiter: TokenBucketRateLimiter
+    api_key: str
+    cost: int
+    capacity: int
+    refill_per_sec: int
+    settled: bool = False
+
+    async def settle(self, actual: int | None) -> None:
+        """`actual` None: usage unknown, keep the estimate. Only the first call
+        counts, because the refund script is not idempotent."""
+        if self.settled:
+            return
+        self.settled = True
+        if actual is None:
+            return
+        await self.limiter.reconcile(
+            self.api_key,
+            estimated=self.cost,
+            actual=actual,
+            capacity=self.capacity,
+            refill_per_sec=self.refill_per_sec,
+        )
+
+
 async def enforce_rate_limit(
     request: Request, body: ChatRequest, api_key: ResolvedApiKey
-) -> None:
+) -> RateReservation | None:
     """Pre-deduct estimated cost; raise 429 if the bucket can't cover it.
 
     Called explicitly by the endpoint AFTER body parsing and auth. We don't
@@ -47,24 +88,17 @@ async def enforce_rate_limit(
     """
     settings = request.app.state.settings
     if not settings.rate_limit.enabled:
-        return
+        return None
 
     limiter: TokenBucketRateLimiter | None = getattr(
         request.app.state, "rate_limiter", None
     )
     if limiter is None:
         # Rate-limit configured-on but no limiter wired (test path). Pass.
-        return
+        return None
 
     cost = _estimate_cost(body)
-    # Per-key override falls back to the global default capacity/refill.
-    if api_key.rate_limit_tokens_per_min is not None:
-        per_min = api_key.rate_limit_tokens_per_min
-        capacity = per_min
-        refill_per_sec = max(1, per_min // 60)
-    else:
-        capacity = settings.rate_limit.default_capacity_tokens
-        refill_per_sec = settings.rate_limit.default_refill_tokens_per_sec
+    capacity, refill_per_sec = bucket_for(settings, api_key.rate_limit_tokens_per_min)
 
     result = await limiter.consume(
         api_key.key, cost, capacity=capacity, refill_per_sec=refill_per_sec
@@ -87,6 +121,9 @@ async def enforce_rate_limit(
                 "X-RateLimit-Tokens-Remaining": str(int(result.tokens_remaining)),
             },
         )
+    if not settings.rate_limit.refund_unused:
+        return None
+    return RateReservation(limiter, api_key.key, cost, capacity, refill_per_sec)
 
 
 def _redact(key: str) -> str:

@@ -14,6 +14,11 @@ Per-request flow:
      routing strategy about the observed latency.
   6. If we run out of candidates, raise NoProvidersAvailable.
 
+The whole flow is: cache lookup → (miss) budget reserve → breaker filter →
+strategy select → retry → fallback → budget settle → output screen → cache
+store on success only. Budget, screening and their bookkeeping live in
+RequestState; input guardrails and rate limiting run before we are called.
+
 Why retry AND fallback?
   - Retry: handles transient failures on a single provider — many real-world
     blips clear on the next attempt and we shouldn't churn through providers.
@@ -32,13 +37,16 @@ from __future__ import annotations
 
 import time
 from collections.abc import AsyncIterator
+from contextlib import aclosing, nullcontext
 
 from gateway.cache.semantic import SemanticCache
 from gateway.observability.logging import get_logger
 from gateway.observability.metrics import Metrics
+from gateway.observability.tracing import RequestTrace, Tracing
 from gateway.providers.base import Provider
-from gateway.providers.errors import ProviderError
+from gateway.providers.errors import ProviderError, ProviderInvalidRequest
 from gateway.providers.models import ChatChunk, ChatRequest, ChatResponse, TokenUsage
+from gateway.request_state import RequestState
 from gateway.resilience.circuit_breaker import BreakerRegistry
 from gateway.resilience.retry import RetryPolicy, retry_async
 from gateway.routing.base import RoutingStrategy
@@ -60,6 +68,7 @@ class Orchestrator:
         breakers: BreakerRegistry | None = None,
         cache: SemanticCache | None = None,
         metrics: Metrics | None = None,
+        tracing: Tracing | None = None,
     ) -> None:
         self._providers = providers
         self._strategy = strategy
@@ -67,14 +76,24 @@ class Orchestrator:
         self._breakers = breakers
         self._cache = cache
         self._metrics = metrics
+        self._tracing = tracing or Tracing()
 
     # ---- candidate selection ----------------------------------------------
+
+    def require_capable_provider(self, request: ChatRequest) -> None:
+        """Lets the HTTP layer answer 400 before a stream has committed to 200."""
+        if self._providers and not any(p.supports(request) for p in self._providers.values()):
+            raise ProviderInvalidRequest("no configured provider supports this response_format")
 
     def _live_candidates(self, request: ChatRequest, exclude: set[str]) -> list[Provider]:
         """Providers that the breaker permits and we haven't already tried."""
         out: list[Provider] = []
+        # A provider that cannot honour the request is skipped, so a mixed pool
+        # doesn't fail every other call. If none can, keep them all: the adapter
+        # then raises the error that says why.
+        capable = {n for n, p in self._providers.items() if p.supports(request)}
         for name, p in self._providers.items():
-            if name in exclude:
+            if name in exclude or (capable and name not in capable):
                 continue
             if self._breakers is not None and not self._breakers.get(
                 name, request.model
@@ -98,6 +117,23 @@ class Orchestrator:
         the caller disconnected, or our own code raised."""
         if self._breakers is not None:
             self._breakers.get(provider.name, model).release()
+
+    def _next_provider(
+        self, request: ChatRequest, tried: set[str], last_error: ProviderError | None
+    ) -> Provider:
+        """Breaker filter, strategy select, then take the breaker slot."""
+        candidates = self._live_candidates(request, exclude=tried)
+        if not candidates:
+            if last_error is not None:
+                # Surface the most recent provider error so callers see WHY we
+                # ran out, not a generic "no providers."
+                raise last_error
+            raise NoProvidersAvailable("no providers available to serve request")
+        provider = self._strategy.select(candidates, request)
+        assert provider is not None  # candidates non-empty
+        tried.add(provider.name)
+        self._reserve(provider, request.model)
+        return provider
 
     def _record_outcome(
         self,
@@ -129,9 +165,56 @@ class Orchestrator:
         """
         return None if request.uses_tools else self._cache
 
+    async def _lookup(
+        self,
+        cache: SemanticCache,
+        request: ChatRequest,
+        state: RequestState,
+        trace: RequestTrace,
+        start: float,
+    ) -> ChatResponse | None:
+        with trace.cache_lookup() as span:
+            result = await cache.lookup(request)
+            span.result(result.response is not None, result.tier)
+        if self._metrics is not None:
+            self._metrics.record_cache(hit=result.response is not None)
+            if result.response is not None:
+                self._metrics.record_cache_tier(result.tier)
+        if result.response is None:
+            return None
+        state.cache_hit = True
+        trace.cache_hit(result.response)
+        if self._metrics is not None:
+            self._metrics.record_request(
+                provider="cache",
+                outcome="ok",
+                cache="hit",
+                latency_sec=time.monotonic() - start,
+            )
+        return result.response
+
+    async def _store(self, cache: SemanticCache, request: ChatRequest, resp: ChatResponse) -> None:
+        # A failure to cache must NOT fail the request the user already got a
+        # good answer for.
+        try:
+            await cache.store(request, resp)
+        except Exception as exc:
+            log.warning("cache.store_failed", error=str(exc))
+
     # ---- public API --------------------------------------------------------
 
-    async def chat(self, request: ChatRequest) -> ChatResponse:
+    async def chat(self, request: ChatRequest, *, state: RequestState | None = None) -> ChatResponse:
+        state = state or RequestState()
+        try:
+            with self._tracing.start_request(request, parent=state.trace_parent) as trace:
+                return await self._chat(request, state, trace)
+        except Exception:
+            state.failed = True
+            raise
+
+    async def _chat(
+        self, request: ChatRequest, state: RequestState, trace: RequestTrace
+    ) -> ChatResponse:
         # Cache lookup happens BEFORE routing — a hit means we never touch a
         # provider, never spend tokens, never advance round-robin. That's the
         # whole point of the cache, and it's why lookup wraps the execution.
@@ -139,35 +222,27 @@ class Orchestrator:
         cache = self._cache_for(request)
         cache_label = "miss" if cache is self._cache else "bypass"
         if cache is not None:
-            result = await cache.lookup(request)
-            if self._metrics is not None:
-                self._metrics.record_cache(hit=result.response is not None)
-                if result.response is not None:
-                    self._metrics.record_cache_tier(result.tier)
-            if result.response is not None:
+            hit = await self._lookup(cache, request, state, trace, start)
+            if hit is not None:
+                return state.screen(request, hit)
+
+        async with state.budget():
+            try:
+                resp = await self._execute_chat(state.upstream_request(request), state, trace)
+            except ProviderError as exc:
                 if self._metrics is not None:
+                    self._metrics.record_provider_error(
+                        provider=exc.provider or "unknown", error_class=type(exc).__name__
+                    )
                     self._metrics.record_request(
-                        provider="cache",
-                        outcome="ok",
-                        cache="hit",
+                        provider=exc.provider or "unknown",
+                        outcome="error",
+                        cache=cache_label,
                         latency_sec=time.monotonic() - start,
                     )
-                return result.response
-
-        try:
-            resp = await self._execute_chat(request)
-        except ProviderError as exc:
-            if self._metrics is not None:
-                self._metrics.record_provider_error(
-                    provider=exc.provider or "unknown", error_class=type(exc).__name__
-                )
-                self._metrics.record_request(
-                    provider=exc.provider or "unknown",
-                    outcome="error",
-                    cache=cache_label,
-                    latency_sec=time.monotonic() - start,
-                )
-            raise
+                raise
+            # Settled before screening: a blocked answer was still paid for.
+            await state.settle(resp)
 
         if self._metrics is not None:
             self._metrics.record_request(
@@ -180,39 +255,30 @@ class Orchestrator:
                 provider=resp.provider_name or "unknown",
                 input_tokens=resp.usage.prompt_tokens,
                 output_tokens=resp.usage.completion_tokens,
+                cached_tokens=resp.usage.cached_tokens,
             )
 
+        screened = state.screen(request, resp)  # raises if blocked: not cached
         # Only complete answers are cached: one cut off by max_tokens would be
         # replayed, truncated, to callers who asked for more.
         if cache is not None and resp.finish_reason == "stop":
-            # Store is fire-and-forget-ish: a failure to cache must NOT fail
-            # the request the user already got a good answer for.
-            try:
-                await cache.store(request, resp)
-            except Exception as exc:
-                log.warning("cache.store_failed", error=str(exc))
-        return resp
+            await self._store(cache, request, resp)  # raw; see RequestState
+        return screened
 
-    async def _execute_chat(self, request: ChatRequest) -> ChatResponse:
+    async def _execute_chat(
+        self, request: ChatRequest, state: RequestState, trace: RequestTrace
+    ) -> ChatResponse:
         tried: set[str] = set()
         last_error: ProviderError | None = None
         while True:
-            candidates = self._live_candidates(request, exclude=tried)
-            if not candidates:
-                if last_error is not None:
-                    # Surface the most recent provider error so callers see
-                    # WHY we ran out, not a generic "no providers."
-                    raise last_error
-                raise NoProvidersAvailable("no providers available to serve request")
-            provider = self._strategy.select(candidates, request)
-            assert provider is not None  # candidates non-empty
-            tried.add(provider.name)
-            self._reserve(provider, request.model)
+            provider = self._next_provider(request, tried, last_error)
+            state.set_provider(provider.name)
 
             start = time.monotonic()
             try:
+                # The span is opened inside the retried callable: one per retry.
                 resp = await retry_async(
-                    lambda p=provider: p.chat(request),
+                    lambda p=provider: trace.call(p.name, lambda: p.chat(request)),
                     self._retry_policy,
                 )
             except ProviderError as exc:
@@ -251,8 +317,25 @@ class Orchestrator:
             )
             return resp
 
-    async def stream(self, request: ChatRequest) -> AsyncIterator[ChatChunk]:
-        """Cache-aware streaming.
+    async def stream(
+        self, request: ChatRequest, *, state: RequestState | None = None
+    ) -> AsyncIterator[ChatChunk]:
+        """Cache-aware streaming, screened on the way out."""
+        state = state or RequestState()
+        try:
+            with self._tracing.start_request(request, parent=state.trace_parent) as trace:
+                body = self._stream_body(request, state, trace)
+                async with aclosing(state.screen_stream(request, body)) as chunks:
+                    async for chunk in chunks:
+                        yield chunk
+        except Exception:
+            state.failed = True
+            raise
+
+    async def _stream_body(
+        self, request: ChatRequest, state: RequestState, trace: RequestTrace
+    ) -> AsyncIterator[ChatChunk]:
+        """The unscreened stream.
 
         On a cache HIT we synthesize a tiny stream (one content chunk + a
         terminal chunk) so streaming clients get the same SSE shape they'd get
@@ -266,20 +349,8 @@ class Orchestrator:
         cache = self._cache_for(request)
         cache_label = "miss" if cache is self._cache else "bypass"
         if cache is not None:
-            result = await cache.lookup(request)
-            if self._metrics is not None:
-                self._metrics.record_cache(hit=result.response is not None)
-                if result.response is not None:
-                    self._metrics.record_cache_tier(result.tier)
-            if result.response is not None:
-                cached = result.response
-                if self._metrics is not None:
-                    self._metrics.record_request(
-                        provider="cache",
-                        outcome="ok",
-                        cache="hit",
-                        latency_sec=time.monotonic() - start,
-                    )
+            cached = await self._lookup(cache, request, state, trace, start)
+            if cached is not None:
                 yield ChatChunk(id=cached.id, model=cached.model, delta_content=cached.content)
                 yield ChatChunk(
                     id=cached.id,
@@ -296,15 +367,21 @@ class Orchestrator:
         model_seen = request.model
         chunk_id_seen = ""
         finish_reason: str | None = None
-        async for chunk in self._execute_stream(request, cache_label):
-            if chunk.delta_content:
-                accumulated.append(chunk.delta_content)
-            model_seen = chunk.model or model_seen
-            chunk_id_seen = chunk.id or chunk_id_seen
-            finish_reason = chunk.finish_reason or finish_reason
-            yield chunk
+        async with state.budget():
+            upstream = self._execute_stream(
+                state.upstream_request(request), state, trace, cache_label
+            )
+            async with aclosing(upstream) as chunks:
+                async for chunk in chunks:
+                    if chunk.delta_content:
+                        accumulated.append(chunk.delta_content)
+                    model_seen = chunk.model or model_seen
+                    chunk_id_seen = chunk.id or chunk_id_seen
+                    finish_reason = chunk.finish_reason or finish_reason
+                    yield chunk
 
         # Stream completed without raising and wasn't cut short → safe to cache.
+        # An output guardrail that blocks stops pulling from us before this line.
         if cache is not None and accumulated and finish_reason == "stop":
             full = ChatResponse(
                 id=chunk_id_seen or "stream",
@@ -312,13 +389,14 @@ class Orchestrator:
                 content="".join(accumulated),
                 finish_reason="stop",
             )
-            try:
-                await cache.store(request, full)
-            except Exception as exc:
-                log.warning("cache.store_failed", error=str(exc))
+            await self._store(cache, request, full)
 
     async def _execute_stream(
-        self, request: ChatRequest, cache_label: str = "miss"
+        self,
+        request: ChatRequest,
+        state: RequestState,
+        trace: RequestTrace,
+        cache_label: str,
     ) -> AsyncIterator[ChatChunk]:
         """Streaming chat with pre-byte fallback.
 
@@ -332,75 +410,79 @@ class Orchestrator:
         # We pull the first chunk eagerly per attempt so we know whether the
         # stream actually started before we commit to it.
         while True:
-            candidates = self._live_candidates(request, exclude=tried)
-            if not candidates:
-                if last_error is not None:
-                    raise last_error
-                raise NoProvidersAvailable("no providers available to serve request")
-            provider = self._strategy.select(candidates, request)
-            assert provider is not None
-            tried.add(provider.name)
-            self._reserve(provider, request.model)
+            provider = self._next_provider(request, tried, last_error)
+            state.set_provider(provider.name)
 
-            start = time.monotonic()
-            it = provider.stream(request)
-            try:
-                first_chunk = await it.__anext__()
-            except StopAsyncIteration:
-                # Provider yielded nothing. Treat as a failure → fallback.
-                self._record_outcome(
-                    provider, request.model, (time.monotonic() - start) * 1000, success=False
-                )
-                last_error = None  # no real error, just empty stream
-                continue
-            except ProviderError as exc:
-                latency_ms = (time.monotonic() - start) * 1000
-                self._record_outcome(
-                    provider,
-                    request.model,
-                    latency_ms,
-                    success=False,
-                    counts_against_breaker=exc.counts_against_breaker,
-                )
-                log.warning(
-                    "orchestrator.stream.pre_byte_failure",
-                    provider=provider.name,
-                    error_class=type(exc).__name__,
-                )
-                last_error = exc
-                if not exc.retryable:
-                    raise
-                continue
-            except BaseException:  # includes CancelledError and GeneratorExit
-                self._release(provider, request.model)
-                raise
-
-            # First byte received: commit. Record TTFT now; remaining errors
-            # surface as mid-stream errors to the caller.
-            ttft_ms = (time.monotonic() - start) * 1000
-            self._record_outcome(provider, request.model, ttft_ms, success=True)
-            if self._metrics is not None:
-                # Latency here is TTFT, which for streaming is the meaningful
-                # number; total stream time is dominated by token count.
-                self._metrics.record_request(
-                    provider=provider.name,
-                    outcome="ok",
-                    cache=cache_label,
-                    latency_sec=ttft_ms / 1000.0,
-                )
-            log.info(
-                "orchestrator.stream.first_byte",
-                provider=provider.name,
-                ttft_ms=round(ttft_ms, 1),
-            )
-
-            yield first_chunk
-            async for chunk in it:
-                if chunk.usage is not None and self._metrics is not None:
-                    self._metrics.record_tokens(
-                        provider=provider.name,
-                        input_tokens=chunk.usage.prompt_tokens,
-                        output_tokens=chunk.usage.completion_tokens,
+            with trace.attempt(provider.name) as attempt:
+                start = time.monotonic()
+                it = provider.stream(request)
+                try:
+                    first_chunk = await it.__anext__()
+                except StopAsyncIteration:
+                    # Provider yielded nothing. Treat as a failure → fallback.
+                    self._record_outcome(
+                        provider, request.model, (time.monotonic() - start) * 1000, success=False
                     )
-                yield chunk
-            return
+                    attempt.fail("empty_stream")
+                    last_error = None  # no real error, just empty stream
+                    continue
+                except ProviderError as exc:
+                    latency_ms = (time.monotonic() - start) * 1000
+                    self._record_outcome(
+                        provider,
+                        request.model,
+                        latency_ms,
+                        success=False,
+                        counts_against_breaker=exc.counts_against_breaker,
+                    )
+                    log.warning(
+                        "orchestrator.stream.pre_byte_failure",
+                        provider=provider.name,
+                        error_class=type(exc).__name__,
+                    )
+                    attempt.fail(exc)
+                    last_error = exc
+                    if not exc.retryable:
+                        raise
+                    continue
+                except BaseException:  # includes CancelledError and GeneratorExit
+                    self._release(provider, request.model)
+                    raise
+
+                # First byte received: commit. Record TTFT now; remaining errors
+                # surface as mid-stream errors to the caller.
+                ttft_ms = (time.monotonic() - start) * 1000
+                self._record_outcome(provider, request.model, ttft_ms, success=True)
+                if self._metrics is not None:
+                    # Latency here is TTFT, which for streaming is the meaningful
+                    # number; total stream time is dominated by token count.
+                    self._metrics.record_request(
+                        provider=provider.name,
+                        outcome="ok",
+                        cache=cache_label,
+                        latency_sec=ttft_ms / 1000.0,
+                    )
+                log.info(
+                    "orchestrator.stream.first_byte",
+                    provider=provider.name,
+                    ttft_ms=round(ttft_ms, 1),
+                )
+
+                # Close the upstream call as soon as we stop reading, not at GC.
+                async with aclosing(it) if hasattr(it, "aclose") else nullcontext():
+                    chunk = first_chunk
+                    while True:
+                        if chunk.usage is not None and self._metrics is not None:
+                            self._metrics.record_tokens(
+                                provider=provider.name,
+                                input_tokens=chunk.usage.prompt_tokens,
+                                output_tokens=chunk.usage.completion_tokens,
+                                cached_tokens=chunk.usage.cached_tokens,
+                            )
+                        await state.observe(chunk, provider.name)
+                        attempt.chunk(chunk)
+                        yield chunk
+                        try:
+                            chunk = await it.__anext__()
+                        except StopAsyncIteration:
+                            return

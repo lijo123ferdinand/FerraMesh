@@ -28,6 +28,9 @@ from pydantic_settings import (
     YamlConfigSettingsSource,
 )
 
+from gateway.guardrails.config import GuardrailsConfig
+from gateway.mcp.config import MCPConfig
+
 
 class ServerConfig(BaseModel):
     host: str = "0.0.0.0"
@@ -43,6 +46,8 @@ class RateLimitConfig(BaseModel):
     enabled: bool = True
     default_capacity_tokens: int = 100_000
     default_refill_tokens_per_sec: int = 1_000
+    # Hand the unused part of the up-front estimate back once real usage is known.
+    refund_unused: bool = False
 
 
 class CacheConfig(BaseModel):
@@ -58,9 +63,15 @@ class CacheConfig(BaseModel):
     index_name: str = "ferramesh:cache:idx"
 
 
+class ComplexityRoutingConfig(BaseModel):
+    medium_threshold: int = 2
+    strong_threshold: int = 4
+
+
 class RoutingConfig(BaseModel):
-    strategy: Literal["round_robin", "least_latency", "cost_aware"] = "round_robin"
+    strategy: Literal["round_robin", "least_latency", "cost_aware", "complexity"] = "round_robin"
     least_latency_ewma_alpha: float = Field(0.3, gt=0.0, le=1.0)
+    complexity: ComplexityRoutingConfig = ComplexityRoutingConfig()
 
 
 class RetryConfig(BaseModel):
@@ -87,6 +98,11 @@ class ProviderConfig(BaseModel):
     enabled: bool = True
     cost_per_1k_input_tokens: float = 0.0
     cost_per_1k_output_tokens: float = 0.0
+    # Prompt-cache prices, used by budgets. None means the plain input price.
+    cost_per_1k_cached_input_tokens: float | None = None
+    cost_per_1k_cache_write_tokens: float | None = None
+    # Used by routing.strategy=complexity: 1 cheap, 2 medium, 3 strongest.
+    quality_tier: int = Field(1, ge=1, le=3)
     # Free-form provider-specific options. Each provider adapter parses its own.
     options: dict[str, Any] = Field(default_factory=dict)
 
@@ -94,12 +110,40 @@ class ProviderConfig(BaseModel):
 class ApiKeyConfig(BaseModel):
     key: str
     rate_limit_tokens_per_min: int | None = None
+    # USD limits (UTC windows); None falls back to the budget defaults.
+    daily_budget_usd: float | None = Field(None, ge=0.0)
+    monthly_budget_usd: float | None = Field(None, ge=0.0)
+    # MCP tools this key may use: "*", "<upstream>__*" or "<upstream>__<tool>".
+    mcp_tools: list[str] = Field(default_factory=list)
+
+
+class BudgetConfig(BaseModel):
+    enabled: bool = False
+    default_daily_usd: float | None = Field(None, ge=0.0)
+    default_monthly_usd: float | None = Field(None, ge=0.0)
+    # Redis unreachable: False rejects budgeted requests, True lets them through.
+    fail_open: bool = False
+    reservation_ttl_sec: int = Field(900, gt=0)
+    # Output cap imposed on budgeted requests that set no max_tokens.
+    default_max_output_tokens: int = Field(4096, gt=0)
+    missing_usage: Literal["estimate", "reserved"] = "estimate"
+    op_timeout_sec: float = Field(1.0, gt=0.0)
+
+
+class TracingConfig(BaseModel):
+    enabled: bool = False
+    service_name: str = "ferramesh"
+    # Full URL including /v1/traces; None means the OTEL_EXPORTER_OTLP_* env vars.
+    otlp_endpoint: str | None = None
+    sample_ratio: float = Field(1.0, ge=0.0, le=1.0)
+    capture_content: bool = False
 
 
 class ObservabilityConfig(BaseModel):
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
     log_format: Literal["json", "console"] = "json"
     metrics_enabled: bool = True
+    tracing: TracingConfig = TracingConfig()
     latency_buckets_ms: list[float] = Field(
         default_factory=lambda: [10, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 30000]
     )
@@ -150,6 +194,9 @@ class Settings(BaseSettings):
     providers: list[ProviderConfig] = Field(default_factory=list)
     api_keys: list[ApiKeyConfig] = Field(default_factory=list)
     observability: ObservabilityConfig = ObservabilityConfig()
+    budget: BudgetConfig = BudgetConfig()
+    guardrails: GuardrailsConfig = GuardrailsConfig()
+    mcp: MCPConfig = MCPConfig()
 
     @field_validator("providers")
     @classmethod

@@ -21,6 +21,8 @@ from gateway.config import ApiKeyConfig, Settings
 class ResolvedApiKey:
     key: str
     rate_limit_tokens_per_min: int | None
+    daily_budget_usd: float | None = None
+    monthly_budget_usd: float | None = None
 
 
 def _extract_bearer(request: Request) -> str | None:
@@ -61,6 +63,8 @@ def _to_resolved(entry: ApiKeyConfig) -> ResolvedApiKey:
     return ResolvedApiKey(
         key=entry.key,
         rate_limit_tokens_per_min=entry.rate_limit_tokens_per_min,
+        daily_budget_usd=entry.daily_budget_usd,
+        monthly_budget_usd=entry.monthly_budget_usd,
     )
 
 

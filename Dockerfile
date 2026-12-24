@@ -19,7 +19,7 @@ COPY pyproject.toml ./
 COPY gateway/ ./gateway/
 COPY README.md ./
 
-RUN pip install --prefix=/install .
+RUN pip install --prefix=/install ".[otel]"
 
 # ---- runtime ----
 FROM python:3.12-slim AS runtime
