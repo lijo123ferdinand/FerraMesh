@@ -16,7 +16,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 Role = Literal["system", "user", "assistant", "tool"]
 
@@ -62,6 +62,26 @@ class NamedToolChoice(BaseModel):
 ToolChoice = Literal["auto", "none", "required"] | NamedToolChoice
 
 
+class JsonSchemaSpec(BaseModel):
+    """The `json_schema` object of OpenAI's response_format."""
+
+    # `schema` is the wire name but shadows a BaseModel attribute, hence the alias.
+    model_config = ConfigDict(populate_by_name=True)
+
+    name: str
+    description: str | None = None
+    schema_: dict[str, Any] | None = Field(None, alias="schema")
+    strict: bool | None = None
+
+
+class ResponseFormat(BaseModel):
+    """Structured output request. Plain text is represented by None, so that
+    asking for it explicitly and not asking at all share a cache entry."""
+
+    type: Literal["json_object", "json_schema"]
+    json_schema: JsonSchemaSpec | None = None
+
+
 class ChatMessage(BaseModel):
     role: Role
     # "" (not None) when an assistant turn is only tool calls, so code that
@@ -88,6 +108,7 @@ class ChatRequest(BaseModel):
     tools: list[Tool] | None = None
     tool_choice: ToolChoice | None = None
     parallel_tool_calls: bool | None = None
+    response_format: ResponseFormat | None = None
 
     @property
     def uses_tools(self) -> bool:
@@ -108,15 +129,25 @@ class ChatRequest(BaseModel):
 
 
 class TokenUsage(BaseModel):
+    """One meaning across providers: `prompt_tokens` is ALL input the provider
+    processed, INCLUDING tokens read from or written to its prompt cache.
+    `cached_tokens` (reads) and `cache_write_tokens` are subsets of it, never
+    additions. That is OpenAI's meaning; Anthropic reports the three disjoint
+    and its adapter adds them up."""
+
     prompt_tokens: int = 0
     completion_tokens: int = 0
     total_tokens: int = 0
+    cached_tokens: int = 0
+    cache_write_tokens: int = 0
 
     def __add__(self, other: TokenUsage) -> TokenUsage:
         return TokenUsage(
             prompt_tokens=self.prompt_tokens + other.prompt_tokens,
             completion_tokens=self.completion_tokens + other.completion_tokens,
             total_tokens=self.total_tokens + other.total_tokens,
+            cached_tokens=self.cached_tokens + other.cached_tokens,
+            cache_write_tokens=self.cache_write_tokens + other.cache_write_tokens,
         )
 
 

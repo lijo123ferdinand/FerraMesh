@@ -41,6 +41,12 @@ class Provider(ABC):
         chunks arrive from upstream. Do NOT collect-then-yield-all — that
         defeats end-to-end streaming."""
 
+    def supports(self, request: ChatRequest) -> bool:
+        """Whether this upstream can honour the request at all. The orchestrator
+        prefers providers that can; chat/stream must still raise
+        ProviderInvalidRequest for what they cannot."""
+        return True
+
     async def aclose(self) -> None:
         """Release HTTP client / connection pool. Default no-op."""
         return None

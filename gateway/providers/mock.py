@@ -69,6 +69,23 @@ def _example_arguments(tool: Tool) -> dict[str, Any]:
     return out
 
 
+def _example_value(schema: dict[str, Any], depth: int = 0) -> Any:
+    """A placeholder instance of a simple JSON Schema (no $ref or composition)."""
+    if "enum" in schema:
+        return schema["enum"][0]
+    if "const" in schema:
+        return schema["const"]
+    kind = schema.get("type")
+    if isinstance(kind, list):
+        kind = kind[0]
+    if depth < 8 and (kind == "object" or "properties" in schema):
+        props = schema.get("properties", {})
+        return {k: _example_value(v, depth + 1) for k, v in props.items()}
+    if depth < 8 and kind == "array" and isinstance(schema.get("items"), dict):
+        return [_example_value(schema["items"], depth + 1)]
+    return None if kind == "null" else _EXAMPLE_VALUES.get(kind, "example")
+
+
 class MockProvider(Provider):
     """Configurable mock for tests and benchmarks."""
 
@@ -127,6 +144,12 @@ class MockProvider(Provider):
     def _latency_seconds(self) -> float:
         jitter = self._rng.uniform(-self._jitter_ms, self._jitter_ms) if self._jitter_ms else 0
         return max(0.0, (self._base_latency_ms + jitter) / 1000.0)
+
+    def _generate_json(self, request: ChatRequest, n_tokens: int) -> str:
+        fmt = request.response_format
+        if fmt is not None and fmt.json_schema and fmt.json_schema.schema_ is not None:
+            return json.dumps(_example_value(fmt.json_schema.schema_))
+        return json.dumps({"text": " ".join(self._generate_text(request, n_tokens))})
 
     def _generate_text(self, request: ChatRequest, n_tokens: int) -> list[str]:
         # Seed the RNG from the conversation so identical prompts -> identical
@@ -188,8 +211,10 @@ class MockProvider(Provider):
             )
 
         n_tokens = min(self._tokens_per_response, request.max_tokens or self._tokens_per_response)
-        words = self._generate_text(request, n_tokens)
-        content = " ".join(words)
+        if request.response_format is not None:
+            content = self._generate_json(request, n_tokens)
+        else:
+            content = " ".join(self._generate_text(request, n_tokens))
         prompt_tokens = self._prompt_token_estimate(request)
 
         return ChatResponse(
@@ -236,11 +261,15 @@ class MockProvider(Provider):
             return
 
         n_tokens = min(self._tokens_per_response, request.max_tokens or self._tokens_per_response)
-        words = self._generate_text(request, n_tokens)
-
-        for i, w in enumerate(words):
+        if request.response_format is not None:
+            content = self._generate_json(request, n_tokens)
+            pieces = [content[i : i + 8] for i in range(0, len(content), 8)]
+        else:
+            words = self._generate_text(request, n_tokens)
             # Prepend space for all but the first token to make a real sentence.
-            piece = (" " if i > 0 else "") + w
+            pieces = [(" " if i > 0 else "") + w for i, w in enumerate(words)]
+
+        for piece in pieces:
             yield ChatChunk(id=chunk_id, model=request.model, delta_content=piece)
             if itl > 0:
                 await asyncio.sleep(itl)

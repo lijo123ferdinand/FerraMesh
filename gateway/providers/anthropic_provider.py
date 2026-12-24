@@ -23,6 +23,7 @@ import uuid
 from collections.abc import AsyncIterator
 from typing import Any
 
+from gateway.providers.anthropic_schema import close_objects
 from gateway.providers.base import Provider
 from gateway.providers.errors import ProviderInvalidRequest
 from gateway.providers.models import (
@@ -54,10 +55,18 @@ def _finish_reason(stop_reason: str | None) -> str:
 
 
 def _usage(u: Any) -> TokenUsage:
+    # Anthropic's input_tokens EXCLUDES cache reads and writes; TokenUsage's
+    # prompt_tokens includes them. The adapter sends no cache_control today, so
+    # both are normally 0, but counting them is what keeps budgets right if it does.
+    read = getattr(u, "cache_read_input_tokens", None) or 0
+    write = getattr(u, "cache_creation_input_tokens", None) or 0
+    prompt = u.input_tokens + read + write
     return TokenUsage(
-        prompt_tokens=u.input_tokens,
+        prompt_tokens=prompt,
         completion_tokens=u.output_tokens,
-        total_tokens=u.input_tokens + u.output_tokens,
+        total_tokens=prompt + u.output_tokens,
+        cached_tokens=read,
+        cache_write_tokens=write,
     )
 
 
@@ -183,6 +192,20 @@ class AnthropicProvider(Provider):
             choice = {**(choice or {"type": "auto"}), "disable_parallel_tool_use": True}
         return {"tools": tools, **({"tool_choice": choice} if choice else {})}
 
+    def supports(self, request: ChatRequest) -> bool:
+        return request.response_format is None or self._output_schema(request) is not None
+
+    @staticmethod
+    def _output_schema(request: ChatRequest) -> dict[str, Any] | None:
+        """The schema to send, or None if the API cannot enforce this request's
+        format. It requires a schema (there is no "any JSON" mode) and accepts only
+        part of JSON Schema."""
+        fmt = request.response_format
+        if fmt is None or fmt.type != "json_schema" or fmt.json_schema is None:
+            return None
+        schema = fmt.json_schema.schema_
+        return None if schema is None else close_objects(schema)
+
     def _build_args(self, req: ChatRequest) -> dict[str, Any]:
         system, messages = self._split_system(req)
         args: dict[str, Any] = {
@@ -193,6 +216,18 @@ class AnthropicProvider(Provider):
             "max_tokens": req.max_tokens or 1024,
             **self._tool_args(req),
         }
+        if req.response_format is not None:
+            schema = self._output_schema(req)
+            if schema is None:
+                # Faking it with a prompt would return unchecked text to a client
+                # that is about to json.loads() it.
+                raise ProviderInvalidRequest(
+                    "anthropic supports response_format only as json_schema, with a schema "
+                    "its structured outputs accept",
+                    provider=self.name,
+                )
+            # name/strict/description have no counterpart; the schema is always enforced.
+            args["output_config"] = {"format": {"type": "json_schema", "schema": schema}}
         if system:
             args["system"] = system
         # Sampling settings go through extra_body: SDK 1.x dropped them as arguments

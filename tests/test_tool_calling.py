@@ -99,7 +99,8 @@ async def test_text_parts_are_accepted(sdk):
         {"tool_choice": "required"},  # no tools
         {"tools": TOOLS, "tool_choice": {"type": "function", "function": {"name": "nope"}}},
         # Fields we would otherwise drop in silence:
-        {"response_format": {"type": "json_object"}},
+        {"response_format": {"type": "yaml"}},
+        {"response_format": {"type": "json_schema"}},  # no schema object
         {"n": 2},
         {"functions": [{"name": "old"}]},
         # Out of range: must be a client error, not a 500.

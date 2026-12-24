@@ -28,7 +28,8 @@ dependencies = [
     "prometheus-client>=0.21",
     "httpx>=0.28",
     "openai>=1.55",
-    "anthropic>=0.40",
+    # >=0.77 for output_config (structured outputs).
+    "anthropic>=0.77",
     # fastembed gives us ONNX-runtime embeddings (~50MB) vs sentence-transformers
     # (~2GB with torch). For an offline-runnable demo, image size matters.
     "fastembed>=0.4",

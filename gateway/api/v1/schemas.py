@@ -20,7 +20,9 @@ from gateway.providers.models import (
     ChatMessage,
     ChatRequest,
     ChatResponse,
+    JsonSchemaSpec,
     NamedToolChoice,
+    ResponseFormat,
     TokenUsage,
     Tool,
     ToolCall,
@@ -56,6 +58,17 @@ class OpenAINamedFunction(BaseModel):
 class OpenAINamedToolChoice(BaseModel):
     type: Literal["function"]
     function: OpenAINamedFunction
+
+
+class OpenAIResponseFormat(BaseModel):
+    type: Literal["text", "json_object", "json_schema"]
+    json_schema: JsonSchemaSpec | None = None
+
+    @model_validator(mode="after")
+    def _check_schema(self) -> OpenAIResponseFormat:
+        if (self.type == "json_schema") != (self.json_schema is not None):
+            raise ValueError("json_schema goes with type 'json_schema', and only with it")
+        return self
 
 
 class OpenAIMessage(BaseModel):
@@ -99,6 +112,8 @@ class OpenAIChatRequest(BaseModel):
     # turns errors in the request body model into a 422; later ones are a 500.
     temperature: float | None = Field(None, ge=0.0, le=2.0)
     max_tokens: int | None = Field(None, gt=0)
+    # The current name for max_tokens; it wins when a client sends both.
+    max_completion_tokens: int | None = Field(None, gt=0)
     top_p: float | None = Field(None, gt=0.0, le=1.0)
     stop: list[str] | str | None = None
     stream: bool = False
@@ -106,6 +121,7 @@ class OpenAIChatRequest(BaseModel):
     tools: list[OpenAITool] | None = None
     tool_choice: Literal["auto", "none", "required"] | OpenAINamedToolChoice | None = None
     parallel_tool_calls: bool | None = None
+    response_format: OpenAIResponseFormat | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -117,9 +133,6 @@ class OpenAIChatRequest(BaseModel):
         this way, and agents just saw a model that never called anything.
         """
         if isinstance(data, dict):
-            fmt = data.get("response_format")
-            if fmt is not None and fmt != {"type": "text"}:
-                raise ValueError("response_format is not supported by this gateway")
             if data.get("n") not in (None, 1):
                 raise ValueError("n > 1 is not supported by this gateway")
             if data.get("functions") or data.get("function_call"):
@@ -145,7 +158,7 @@ class OpenAIChatRequest(BaseModel):
             messages=[m.to_internal() for m in self.messages],
             model=self.model,
             temperature=self.temperature,
-            max_tokens=self.max_tokens,
+            max_tokens=self.max_completion_tokens or self.max_tokens,
             top_p=self.top_p,
             stop=stop,
             stream=self.stream,
@@ -157,6 +170,14 @@ class OpenAIChatRequest(BaseModel):
                 else choice
             ),
             parallel_tool_calls=self.parallel_tool_calls,
+            response_format=(
+                None
+                if self.response_format is None or self.response_format.type == "text"
+                else ResponseFormat(
+                    type=self.response_format.type,
+                    json_schema=self.response_format.json_schema,
+                )
+            ),
         )
 
 
@@ -175,10 +196,26 @@ class OpenAIChoice(BaseModel):
     finish_reason: str = "stop"
 
 
+class OpenAIPromptTokensDetails(BaseModel):
+    cached_tokens: int = 0
+
+
 class OpenAIUsage(BaseModel):
     prompt_tokens: int = 0
     completion_tokens: int = 0
     total_tokens: int = 0
+    prompt_tokens_details: OpenAIPromptTokensDetails = Field(
+        default_factory=OpenAIPromptTokensDetails
+    )
+
+    @classmethod
+    def from_internal(cls, u: TokenUsage) -> OpenAIUsage:
+        return cls(
+            prompt_tokens=u.prompt_tokens,
+            completion_tokens=u.completion_tokens,
+            total_tokens=u.total_tokens,
+            prompt_tokens_details=OpenAIPromptTokensDetails(cached_tokens=u.cached_tokens),
+        )
 
 
 class OpenAIChatResponse(BaseModel):
@@ -214,11 +251,7 @@ class OpenAIChatResponse(BaseModel):
                     finish_reason=r.finish_reason,
                 )
             ],
-            usage=OpenAIUsage(
-                prompt_tokens=r.usage.prompt_tokens,
-                completion_tokens=r.usage.completion_tokens,
-                total_tokens=r.usage.total_tokens,
-            ),
+            usage=OpenAIUsage.from_internal(r.usage),
             ferramesh_provider=r.provider_name,
         )
 
@@ -287,13 +320,5 @@ def internal_chunk_to_openai(
         id=chunk_id,
         model=model,
         choices=[OpenAIStreamChoice(delta=delta, finish_reason=finish_reason)],
-        usage=(
-            OpenAIUsage(
-                prompt_tokens=usage.prompt_tokens,
-                completion_tokens=usage.completion_tokens,
-                total_tokens=usage.total_tokens,
-            )
-            if usage is not None
-            else None
-        ),
+        usage=OpenAIUsage.from_internal(usage) if usage is not None else None,
     )
