@@ -161,7 +161,7 @@ gateway/
 | **Unsupported fields that change meaning get a 422** | `response_format`, `n > 1` and `functions` are refused, because ignoring them returns an answer that looks right and isn't. Harmless unknown fields are ignored. | Some clients must drop a parameter before switching to the gateway. |
 | **Rate limit = Redis Lua token-bucket** | Atomic read-refill-check-write across N pods. A naive in-memory counter gives each pod its own count → an N-pod deploy honors N× the limit. | Adds a Redis round-trip per request; pre-deducts an *estimate* (no post-call reconciliation — see scale section). |
 | **Bucket denominated in tokens, not requests** | LLM cost scales with tokens; a 4000-token call shouldn't bill like a 1-token one. | Need a pre-call token estimate (chars/4 + max_tokens). |
-| **Two-tier cache: L1 exact + L2 semantic** | L1 is a SHA-256-keyed Redis GET that skips the embedder on identical prompts (the common case — FAQ replay, agent loops, retry storms). L2 catches paraphrases. On an L2 hit we promote the response into L1 under the new prompt's exact key, so the next identical request bypasses embedding too. **Lifted measured throughput from ~260 to ~830 req/s.** | Two tiers to reason about; L1 stores duplicate metadata. The "promote on L2 hit" decision permanently associates a prompt with its neighbor's response — same behavior as before, just cheaper. |
+| **Two-tier cache: L1 exact + L2 semantic** | L1 is a SHA-256-keyed Redis GET that skips the embedder on identical prompts (the common case — FAQ replay, agent loops, retry storms). L2 catches paraphrases. On an L2 hit we promote the response into L1 under the new prompt's exact key, so the next identical request bypasses embedding too. **Lifted measured throughput from ~250 to ~3,000 req/s at 200 concurrent clients (all repeated prompts).** | Two tiers to reason about; L1 stores duplicate metadata. The "promote on L2 hit" decision permanently associates a prompt with its neighbor's response — same behavior as before, just cheaper. |
 | **Semantic (L2) cache in RediSearch HNSW** | One datastore for cache + rate limit → simple compose. HNSW is sub-linear (FLAT would be O(N)). | Approximate recall (fine — we already accept staleness via threshold); not as scalable as a dedicated vector DB at billions of vectors. |
 | **Local ONNX embeddings (fastembed/BGE)** | Runs offline, no API key, ~50 MB (vs ~2 GB for torch+sentence-transformers). | CPU-bound. With L1 in front of L2 the embedder is bypassed on >99% of hits in the benchmark; without L1 it was the throughput ceiling (see BENCHMARKS.md). |
 | **Configurable similarity threshold + TTL** | 0.95 default is conservative (few false positives). Lower → more hits, more staleness risk. | The hit-rate/staleness curve is workload-specific; we expose the knobs and measure them. |
@@ -231,8 +231,8 @@ Roughly in priority order, informed by the benchmark findings:
 
 1. **Embedding throughput, for the cases L1 doesn't catch.** The L1 exact-prompt
    tier (shipped — `gateway/cache/exact.py`) already takes the embedder off the
-   hot path for repeated prompts, lifting measured throughput from ~260 to
-   ~830 req/s in the bench. The remaining ceiling is novel-prompt traffic,
+   hot path for repeated prompts, lifting measured throughput from ~250 to
+   ~3,000 req/s in the bench. The remaining ceiling is novel-prompt traffic,
    which still goes to L2 and pays the embedding CPU cost. Options if that
    matters for your workload: (a) batch embeddings across concurrent requests;
    (b) move embedding to a dedicated GPU service or ONNX-on-GPU; (c) make the

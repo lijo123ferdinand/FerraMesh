@@ -2,7 +2,7 @@
 
 Sits in front of the semantic cache. The semantic cache embeds every incoming
 prompt and runs an HNSW KNN search; embedding is CPU-bound and is the
-throughput ceiling of the cache (see BENCHMARKS.md — ~260 req/s on 8 cores).
+throughput ceiling of the cache (see BENCHMARKS.md — ~250 req/s on 8 cores).
 
 For identical prompts (FAQ replay, retry storms, deterministic eval harnesses,
 agent loops that re-issue the same tool prompt) we don't need similarity at

@@ -100,10 +100,10 @@ Use the Makefile — `make help` lists everything. Common:
   needs it because `pyproject.toml` declares it as the package readme. If you
   edit `.dockerignore`, keep that comment.
 - **fastembed is CPU-bound and runs in a thread executor.** It WAS the
-  throughput ceiling of the semantic cache (~260 req/s on 8 cores). The L1
+  throughput ceiling of the semantic cache (~250 req/s on 8 cores). The L1
   exact-prompt tier (`cache/exact.py`) now bypasses it on identical prompts
   and after L2-hit promotion — ~99.95% L1 hit rate on the BENCHMARKS workload,
-  ~830 req/s. Embedding is still the ceiling for *novel*-prompt traffic that
+  ~3,000 req/s. Embedding is still the ceiling for *novel*-prompt traffic that
   has to flow through L2.
 - **L2 hits promote into L1.** When `SemanticCache.lookup` returns a semantic
   hit, it writes the response into L1 under the current prompt's exact key.
