@@ -16,11 +16,9 @@ Why TOKENS rather than REQUESTS:
 
 Estimation caveat:
   We pre-deduct an estimate of the call's token cost before we know the
-  actual completion size. That's deliberately conservative — over-estimating
-  is safer than under-estimating in a multi-tenant gateway. A production
-  follow-up would reconcile post-call by adding back any over-estimate;
-  for the demo we don't, and the README notes it under "what would change
-  for production."
+  actual completion size, because over-estimating is safer than
+  under-estimating in a multi-tenant gateway. Once usage is known the caller
+  hands the excess back with `reconcile()`. Under-estimates are not clawed back.
 """
 
 from __future__ import annotations
@@ -30,6 +28,11 @@ from dataclasses import dataclass
 from importlib import resources
 
 from redis.asyncio import Redis
+from redis.exceptions import RedisError
+
+from gateway.observability.logging import get_logger
+
+log = get_logger("gateway.rate_limit")
 
 # Long idle TTL so cold keys eventually evict but typical traffic keeps the
 # bucket alive forever. 10x the time-to-fill-from-zero is a reasonable rule.
@@ -64,6 +67,9 @@ class TokenBucketRateLimiter:
         # `register_script` caches the SHA after first EVAL and uses EVALSHA
         # thereafter — saves bandwidth on every call.
         self._script = self._redis.register_script(self._script_src)
+        self._refund_script = self._redis.register_script(
+            resources.files("gateway.rate_limit").joinpath("refund.lua").read_text()
+        )
 
     def _key(self, api_key: str) -> str:
         return f"{self._key_prefix}{api_key}"
@@ -94,4 +100,51 @@ class TokenBucketRateLimiter:
             allowed=allowed,
             tokens_remaining=tokens_remaining,
             retry_after_ms=retry_after_ms,
+        )
+
+    async def refund(
+        self,
+        api_key: str,
+        amount: int,
+        *,
+        capacity: int | None = None,
+        refill_per_sec: int | None = None,
+    ) -> float | None:
+        """Atomically return `amount` tokens, capped at capacity.
+
+        Pass the same capacity/refill as the matching `consume`. Not idempotent:
+        call once per request. Never raises on Redis errors (returns None): a
+        lost refund only makes the limit stricter until the bucket refills.
+        """
+        if amount < 0:
+            raise ValueError("amount must be non-negative")
+        cap = capacity if capacity is not None else self._default_capacity
+        refill = refill_per_sec if refill_per_sec is not None else self._default_refill_per_sec
+        try:
+            result = await self._refund_script(
+                keys=[self._key(api_key)],
+                args=[cap, refill, amount, int(time.time() * 1000), self._idle_ttl_sec],
+            )
+        except RedisError as exc:
+            log.warning("rate_limit.refund_failed", error=str(exc))
+            return None
+        return float(result)
+
+    async def reconcile(
+        self,
+        api_key: str,
+        *,
+        estimated: int,
+        actual: int,
+        capacity: int | None = None,
+        refill_per_sec: int | None = None,
+    ) -> float | None:
+        """Refund the over-estimate, if there was one."""
+        if estimated <= actual:
+            return None
+        return await self.refund(
+            api_key,
+            estimated - max(actual, 0),
+            capacity=capacity,
+            refill_per_sec=refill_per_sec,
         )

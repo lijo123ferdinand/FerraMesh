@@ -64,6 +64,7 @@ include = ["gateway*"]
 # Ship the Lua script alongside its Python wrapper so importlib.resources can
 # locate it both in editable installs and in the built wheel/Docker image.
 "gateway.rate_limit" = ["*.lua"]
+"gateway.budget" = ["*.lua"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
