@@ -195,12 +195,18 @@ class AnthropicProvider(Provider):
         }
         if system:
             args["system"] = system
+        # Sampling settings go through extra_body: SDK 1.x dropped them as arguments
+        # (a TypeError here), but the API still takes them for models that allow it.
+        # Either way they end up at the top level of the request JSON.
+        sampling: dict[str, float] = {}
         if req.temperature is not None:
             # OpenAI's range is 0-2, Anthropic's is 0-1. Clamp, don't fail: otherwise
             # a fallback from OpenAI would turn a valid request into a 400.
-            args["temperature"] = min(req.temperature, 1.0)
+            sampling["temperature"] = min(req.temperature, 1.0)
         if req.top_p is not None:
-            args["top_p"] = req.top_p
+            sampling["top_p"] = req.top_p
+        if sampling:
+            args["extra_body"] = sampling
         if req.stop:
             args["stop_sequences"] = req.stop
         return args

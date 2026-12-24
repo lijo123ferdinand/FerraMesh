@@ -1,18 +1,19 @@
 """OpenAI and Anthropic adapters, driven through the real vendor SDKs.
 
-Only the network is fake (httpx.MockTransport), so SDK request building, response
+Only the network is fake (MockTransport), so SDK request building, response
 parsing, SSE decoding and exception types are all the real thing. These don't
 prove that today's live APIs behave like the recorded shapes below.
 """
 
 from __future__ import annotations
 
+import importlib
 import json
 
+import anthropic
 import httpx
+import openai
 import pytest
-from anthropic import AsyncAnthropic
-from openai import AsyncOpenAI
 
 from gateway.providers.anthropic_provider import AnthropicProvider
 from gateway.providers.errors import (
@@ -25,32 +26,66 @@ from gateway.providers.errors import (
 from gateway.providers.models import ChatMessage, ChatRequest, NamedToolChoice, Tool, ToolCall
 from gateway.providers.openai_provider import OpenAIProvider
 
+SSE = {"content-type": "text/event-stream"}
 SCHEMA = {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]}
 TOOLS = [Tool(name="get_order", description="Look up", parameters=SCHEMA), Tool(name="ping")]
 
 
+def _http_library(sdk):
+    """httpx or httpx2, whichever this SDK version is built on. Each SDK only
+    accepts clients, responses and errors from its own library."""
+    client = next(c for c in sdk.DefaultAsyncHttpxClient.__mro__ if c.__name__ == "AsyncClient")
+    return importlib.import_module(client.__module__.split(".")[0])
+
+
+class Dropped:
+    """Reply that sends `first` and then loses the connection."""
+
+    def __init__(self, first: str) -> None:
+        self.first = first.encode()
+
+
 class Upstream:
-    """Replies with `reply` to everything and remembers the last request body."""
+    """Replies with `reply` to everything and remembers the last request body.
+
+    Tests write replies with httpx; they are rebuilt here in the SDK's library.
+    """
 
     def __init__(self) -> None:
-        self.reply: httpx.Response | Exception | None = None
+        self.reply: httpx.Response | Exception | Dropped | None = None
         self.body: dict = {}
+        self.lib = httpx
 
-    def __call__(self, request: httpx.Request) -> httpx.Response:
+    def __call__(self, request):
         self.body = json.loads(request.content)
-        if isinstance(self.reply, Exception):
-            raise self.reply
-        return self.reply
+        lib, reply = self.lib, self.reply
+        if isinstance(reply, Exception):
+            raise getattr(lib, type(reply).__name__)(str(reply))
+        if isinstance(reply, Dropped):
+
+            class Stream(lib.AsyncByteStream):
+                async def __aiter__(self):
+                    yield reply.first
+                    raise lib.ReadError("connection dropped")
+
+            return lib.Response(200, headers=SSE, stream=Stream())
+        return lib.Response(
+            reply.status_code,
+            headers={"content-type": reply.headers["content-type"]},
+            content=reply.content,
+        )
 
 
 def _provider(kind: str, upstream: Upstream):
-    http = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
+    sdk = openai if kind == "openai" else anthropic
+    upstream.lib = lib = _http_library(sdk)
+    http = lib.AsyncClient(transport=lib.MockTransport(upstream))
     if kind == "openai":
         p = OpenAIProvider("up", model="real-model", api_key="k")
-        p._client = AsyncOpenAI(api_key="k", max_retries=0, http_client=http)
+        p._client = openai.AsyncOpenAI(api_key="k", max_retries=0, http_client=http)
     else:
         p = AnthropicProvider("up", model="real-model", api_key="k")
-        p._client = AsyncAnthropic(api_key="k", max_retries=0, http_client=http)
+        p._client = anthropic.AsyncAnthropic(api_key="k", max_retries=0, http_client=http)
     return p
 
 
@@ -96,7 +131,7 @@ def _sse(events: list, *, named: bool) -> httpx.Response:
         if named:
             out += f"event: {e['type']}\n"
         out += f"data: {e if isinstance(e, str) else json.dumps(e)}\n\n"
-    return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=out)
+    return httpx.Response(200, headers=SSE, content=out)
 
 
 async def _collect(provider, req):
@@ -371,15 +406,6 @@ async def test_upstream_errors_map_to_our_taxonomy(up, kind, stream, reply, expe
     assert e.value.provider == "up"
 
 
-class _Breaks(httpx.AsyncByteStream):
-    def __init__(self, first: bytes) -> None:
-        self.first = first
-
-    async def __aiter__(self):
-        yield self.first
-        raise httpx.ReadError("connection dropped")
-
-
 @pytest.mark.parametrize("kind", ["openai", "anthropic"])
 async def test_connection_dropped_mid_stream(up, kind):
     first = (
@@ -389,9 +415,7 @@ async def test_connection_dropped_mid_stream(up, kind):
         + json.dumps({"type": "message_start", "message": _claude_message([], None)})
         + "\n\n"
     )
-    up.reply = httpx.Response(
-        200, headers={"content-type": "text/event-stream"}, stream=_Breaks(first.encode())
-    )
+    up.reply = Dropped(first)
     with pytest.raises(ProviderUnavailable):
         await _collect(_provider(kind, up), _req())
 

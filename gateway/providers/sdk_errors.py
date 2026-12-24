@@ -8,9 +8,8 @@ class-by-class list that forgets one leaks a raw SDK exception out as a 500.
 
 from __future__ import annotations
 
+from importlib import import_module
 from types import ModuleType
-
-import httpx
 
 from gateway.providers.errors import (
     ProviderAuthError,
@@ -22,14 +21,34 @@ from gateway.providers.errors import (
 )
 
 
+def _transport_modules() -> list[ModuleType]:
+    """The HTTP libraries an SDK may be built on.
+
+    Newer anthropic releases moved from httpx to httpx2, whose exceptions are
+    unrelated classes. Checking httpx alone would let a connection dropped in
+    mid-stream escape untranslated.
+    """
+    found = []
+    for name in ("httpx", "httpx2"):
+        try:
+            found.append(import_module(name))
+        except ImportError:
+            continue
+    return found
+
+
+_TRANSPORT_TIMEOUTS = tuple(m.TimeoutException for m in _transport_modules())
+_TRANSPORT_ERRORS = tuple(m.HTTPError for m in _transport_modules())
+
+
 def translate_sdk_error(exc: Exception, sdk: ModuleType, provider: str) -> Exception:
     """Return the ProviderError for `exc`, or `exc` itself if it isn't an upstream failure."""
     if isinstance(exc, ProviderError):
         return exc
     cls: type[ProviderError]
-    # httpx errors show up raw when the connection drops while a stream is being
+    # Transport errors show up raw when the connection drops while a stream is being
     # read: the SDKs only wrap errors from the initial request.
-    if isinstance(exc, (sdk.APITimeoutError, httpx.TimeoutException)):
+    if isinstance(exc, (sdk.APITimeoutError, *_TRANSPORT_TIMEOUTS)):
         cls = ProviderTimeout
     elif isinstance(exc, sdk.APIStatusError):
         code = exc.status_code
@@ -45,7 +64,7 @@ def translate_sdk_error(exc: Exception, sdk: ModuleType, provider: str) -> Excep
             # 5xx, and also 200: an error event inside an open SSE stream (e.g.
             # Anthropic's overloaded_error) carries the stream's own status.
             cls = ProviderUnavailable
-    elif isinstance(exc, (sdk.APIError, httpx.HTTPError)):
+    elif isinstance(exc, (sdk.APIError, *_TRANSPORT_ERRORS)):
         cls = ProviderUnavailable
     else:
         return exc
