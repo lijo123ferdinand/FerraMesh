@@ -13,6 +13,8 @@ redis:
   # Single shared connection pool. Sized for hundreds of concurrent streams
   # without exhausting Redis connections.
   pool_max_connections: 64
+  # Applies to connect and to each command. A hung Redis must not hang requests.
+  socket_timeout_sec: 2.0
 
 rate_limit:
   enabled: true
@@ -21,12 +23,14 @@ rate_limit:
   # large. See gateway/rate_limit/token_bucket.py for the Lua script.
   default_capacity_tokens: 100000
   default_refill_tokens_per_sec: 1000
+  # Return the unused part of the up-front estimate once real usage is known.
+  refund_unused: false
 
 cache:
   enabled: true
   # 0.95 cosine similarity is a conservative default. Lower → more hits + more
-  # risk of returning a semantically-close-but-wrong response. See README
-  # "Semantic cache tradeoffs" section for measured hit-rate at 0.90 vs 0.95.
+  # risk of returning a semantically-close-but-wrong response. 0.95 does not rule
+  # that out: "give json true" and "give json false" scored 0.981.
   similarity_threshold: 0.95
   ttl_seconds: 3600
   # Local ONNX embedding model. ~33MB, runs offline, ~5ms per embed on CPU.
@@ -36,11 +40,16 @@ cache:
   index_name: ferramesh:cache:idx
 
 routing:
-  # One of: round_robin | least_latency | cost_aware
+  # One of: round_robin | least_latency | cost_aware | complexity
   strategy: round_robin
   # least_latency uses an EWMA of recent provider latencies; cost_aware
   # picks the cheapest provider whose breaker is closed.
   least_latency_ewma_alpha: 0.3
+  # strategy=complexity scores each request and picks the cheapest provider whose
+  # quality_tier is high enough. Heuristic; see load_test/eval_router.py.
+  complexity:
+    medium_threshold: 2
+    strong_threshold: 4
 
 resilience:
   retry:
@@ -62,6 +71,7 @@ providers:
   - name: mock-fast
     type: mock
     enabled: true
+    quality_tier: 2  # 1-3; only used by routing.strategy=complexity
     cost_per_1k_input_tokens: 0.001
     cost_per_1k_output_tokens: 0.002
     options:
@@ -89,6 +99,9 @@ providers:
     cost_per_1k_output_tokens: 0.0006
     options:
       model: gpt-4o-mini
+      # Field used for the output cap. Defaults to max_completion_tokens, or to
+      # max_tokens when base_url points at an OpenAI-compatible server.
+      # max_tokens_param: max_completion_tokens
 
   - name: anthropic-haiku
     type: anthropic
@@ -103,6 +116,9 @@ providers:
 api_keys:
   - key: demo-key-1
     rate_limit_tokens_per_min: 600000
+    # daily_budget_usd: 5.0        # needs budget.enabled
+    # monthly_budget_usd: 50.0
+    # mcp_tools: ["docs__*"]       # needs mcp.enabled; default is no tools
 
 observability:
   log_level: INFO
@@ -111,3 +127,43 @@ observability:
   metrics_enabled: true
   # Histogram buckets tuned for LLM latency (50ms..30s).
   latency_buckets_ms: [10, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 30000]
+  # OpenTelemetry GenAI spans. Needs the `otel` extra.
+  tracing:
+    enabled: false
+    service_name: ferramesh
+    # otlp_endpoint: http://otel-collector:4318/v1/traces
+    sample_ratio: 1.0
+    # Prompts and completions on spans. Output is never captured while
+    # guardrails are enabled.
+    capture_content: false
+
+# Per-key USD spend limits, reserve-then-settle in Redis. Provider cost_per_1k_*
+# values are the price list (optional: cost_per_1k_cached_input_tokens,
+# cost_per_1k_cache_write_tokens). The up-front hold uses the dearest enabled
+# provider and the full output cap, so set limits well above one hold.
+budget:
+  enabled: false
+  # default_daily_usd: 10.0
+  # default_monthly_usd: 100.0
+  fail_open: false            # budget store not answering: reject (503)
+  reservation_ttl_sec: 900
+  default_max_output_tokens: 4096
+  missing_usage: estimate     # estimate | reserved
+  op_timeout_sec: 1.0
+
+# PII / secret / prompt-injection checks. Injection detection is a weak phrase
+# heuristic, not a defence.
+guardrails:
+  enabled: false
+  pii: {input: redact, output: redact}          # block | redact | flag | off
+  secrets: {input: block, output: redact}
+  injection: {user_action: flag, tool_action: flag}
+  stream_holdback_chars: 256
+
+# MCP tool gateway on POST /v1/mcp. Keys get no tools unless granted (mcp_tools).
+mcp:
+  enabled: false
+  upstreams: []
+  # - {name: docs, url: "http://docs-mcp:9000/mcp", timeout_sec: 10, bearer_token_env: DOCS_MCP_TOKEN}
+  allowed_origins: []
+  tool_call_cost_tokens: 100   # rate-limit bucket tokens per tools/call

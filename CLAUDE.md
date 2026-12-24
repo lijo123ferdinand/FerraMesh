@@ -19,16 +19,21 @@ gateway/
   app.py             # FastAPI app factory + lifespan (single owner of all components)
   config.py          # Pydantic Settings; env > YAML precedence is load-bearing
   orchestrator.py    # chat()/stream() = cache → filter-by-breaker → select → retry → fallback
-  api/               # routers: health, chat (SSE + non-stream), metrics
+  request_state.py   # per-request hooks: budget, output screen, trace parent, billable tokens
+  streaming.py       # ClosingStreamingResponse: cleanup runs however the stream ends
+  api/               # routers: health, chat (SSE + non-stream), metrics, mcp
   middleware/        # auth, rate_limit, request_context (pure-ASGI for SSE)
-  providers/         # ABC + mock, openai_provider, anthropic_provider, registry
-  routing/           # round_robin, least_latency (EWMA), cost_aware
+  providers/         # ABC + mock, openai_provider, anthropic_provider, anthropic_schema, registry
+  routing/           # round_robin, least_latency (EWMA), cost_aware, complexity
+  budget/            # USD limits: reserve/settle/extend Lua + governor
+  guardrails/        # PII/secret/injection detectors, streaming redaction
+  mcp/               # MCP tool gateway (server side + upstream client)
   resilience/        # retry (jitter modes) + circuit_breaker (per provider::model)
-  rate_limit/        # token_bucket.py + token_bucket.lua (atomic across pods)
+  rate_limit/        # token_bucket.py + token_bucket.lua, refund.lua (atomic across pods)
   cache/             # exact (L1, SHA-256 GET) + semantic (L2, embed+KNN) + embeddings + vector_index
-  observability/     # metrics (per-app CollectorRegistry) + logging (structlog)
+  observability/     # metrics (per-app CollectorRegistry), logging (structlog), tracing (OTel)
 config/              # example + bench YAML, prometheus.yml
-load_test/           # k6_chat.js, sse_harness.py, run_sweep.sh
+load_test/           # k6_chat.js, sse_harness.py, run_sweep.sh, eval_{router,guardrails}.py
 tests/               # conftest builds settings from a small helper
 ```
 
@@ -73,6 +78,12 @@ Use the Makefile — `make help` lists everything. Common:
 - **Real OpenAI/Anthropic adapters exist but are env-gated OFF by default.**
   The mock provider is the load-bearing default; the stack must keep running
   fully offline.
+- **New features default to OFF** (budget, guardrails, MCP, tracing, complexity
+  routing, `rate_limit.refund_unused`). The offline mock stack must not change
+  unless a feature is enabled.
+- **Cache raw, screen on every serve.** The cache stores the provider's answer;
+  `RequestState.screen` applies current policy to hits and misses. Input is
+  redacted before the cache key. Blocked answers are not stored.
 - **Comments explain WHY**, not WHAT. This is interview-facing code — call out
   the tradeoff, the failure mode it prevents, or the reason a non-obvious
   choice was made. Don't narrate the obvious.
@@ -111,6 +122,15 @@ Use the Makefile — `make help` lists everything. Common:
   entry never earn their own L1 key and pay embedding cost forever. Test:
   `test_l2_hit_promotes_to_l1`. Don't remove the promotion without a strong
   reason.
+- **Redis outage policy: the cache fails open, the rate limiter fails closed.** A
+  cache error is a miss; a limiter error raises `RateLimiterUnavailable`, which
+  `app.py` maps to 503. Keep the client's socket timeout: without it a paused
+  Redis hangs every request (`tests/test_redis_outage.py`).
+- **Budget holds are priced at the dearest enabled provider**, so a small test
+  limit refuses after very little real spend. That is intended.
+- **Ending a budget or rate reservation is the stream's `on_close` job.** A
+  client that disconnects never resumes the generator, so don't move cleanup
+  into code after the last `yield`.
 - **Local Docker buildkit on this machine was wedged** ("snapshot does not
   exist") and `buildx` isn't installed. Workaround:
   `DOCKER_BUILDKIT=0 COMPOSE_DOCKER_CLI_BUILD=0 docker compose build`.
@@ -123,8 +143,10 @@ Use the Makefile — `make help` lists everything. Common:
 - New routing strategy → implement `RoutingStrategy` (`select` +
   `record_outcome`), register in `routing/registry.py`, add a test that covers
   both selection and outcome recording.
-- Touching the orchestrator → preserve the order: cache lookup → breaker
-  filter → strategy select → retry → fallback → cache store on success only.
+- Touching the orchestrator → preserve the order: cache lookup → budget reserve →
+  breaker filter → strategy select → retry → fallback → budget settle → output
+  screen → cache store on success only. Rate limit and input guardrails run
+  before it, in the endpoint.
   Metrics are recorded inline; don't push them into a middleware.
 - Touching SSE → don't wrap responses in anything that buffers. Verify with
   `make up` + a streaming curl, not just pytest.
