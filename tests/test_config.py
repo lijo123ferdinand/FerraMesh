@@ -14,6 +14,14 @@ import pytest
 from gateway.config import load_settings
 
 
+@pytest.fixture(autouse=True)
+def _restore_config_file_env(monkeypatch):
+    # load_settings() exports FERRAMESH_CONFIG_FILE into os.environ and leaves it
+    # there. Registering the variable with monkeypatch restores it on teardown;
+    # otherwise every later test that builds Settings() reads our tmp YAML.
+    monkeypatch.setenv("FERRAMESH_CONFIG_FILE", "")
+
+
 def _write_yaml(tmp_path, body: str) -> str:
     p = tmp_path / "config.yaml"
     p.write_text(dedent(body))
